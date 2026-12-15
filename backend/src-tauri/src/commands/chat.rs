@@ -1,25 +1,32 @@
 // ============================================================================
 // FILE SUMMARY: Chat lifecycle & streaming turn IPC commands (`get_app_info`,
 // `send_message`, `cancel_turn`, `list_chats`, `create_chat`, `get_chat`,
-// `toggle_pin_chat`, `delete_chat`) matching §7.2 of architecture.md.
+// `toggle_pin_chat`, `delete_chat`) matching §7.2 of architecture.md and
+// hydrating persisted `StoredSourceRow` entries with live `openAllowed`,
+// `stale`, and `offline` flags.
 // CONNECTIONS:
 //   - Invoked by: frontend/src/shared/lib/tauriClient.ts and
-//     frontend/src/features/chat/{useChatStore,useChatStream}.ts.
-//   - Calls: src-tauri/src/orchestrator/engine.rs and
+//     frontend/src/features/chat/useChatStore.ts.
+//   - Calls: src-tauri/src/orchestrator/{engine,verifier}.rs and
 //     crates/storage/src/repo/chats_repo.rs.
 // ============================================================================
 
 use crate::error::AppError;
 use crate::orchestrator::engine::run_chat_turn;
-use crate::orchestrator::ChatStreamEvent;
+use crate::orchestrator::verifier::{
+    check_local_file_freshness, is_executable_or_active_content,
+};
+use crate::orchestrator::{ChatStreamEvent, SourceCardDto};
 use crate::sidecar::default_recommended_model_id;
 use crate::state::AppState;
 use serde::Serialize;
+use std::path::Path;
 use storage::repo::chats_repo::{
-    create_chat as db_create_chat, delete_chat_cascade, get_chat_detail, list_chats as db_list_chats,
-    toggle_pin_chat as db_toggle_pin, ChatDetail, ChatSummary,
+    create_chat as db_create_chat, delete_chat_cascade, get_chat_detail,
+    list_chats as db_list_chats, toggle_pin_chat as db_toggle_pin, ChatDetail, ChatSummary,
 };
 use storage::repo::settings_repo::get_setting_string;
+use storage::StoragePools;
 use tauri::ipc::Channel;
 use tauri::State;
 
@@ -33,6 +40,90 @@ pub struct AppInfoDto {
     pub os: String,
     pub recovered_from_backup: Option<String>,
     pub index_was_rebuilt: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMessageDto {
+    pub seq: i64,
+    pub id: String,
+    pub chat_id: String,
+    pub role: String,
+    pub content: String,
+    pub origin_tag: String,
+    pub lane: String,
+    pub status: String,
+    pub scrubbed: bool,
+    pub token_count: i64,
+    pub created_at: i64,
+    pub sources: Vec<SourceCardDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatDetailDto {
+    pub chat: ChatSummary,
+    pub messages: Vec<StoredMessageDto>,
+}
+
+fn hydrate_chat_detail_dto(pools: &StoragePools, detail: ChatDetail) -> ChatDetailDto {
+    // hydrate_chat_detail_dto() enriches stored message_sources rows with live freshness and openAllowed flags
+    // Called from: create_chat() and get_chat() in backend/src-tauri/src/commands/chat.rs
+    // Connects to: check_local_file_freshness() and is_executable_or_active_content() in verifier.rs
+    let messages = detail
+        .messages
+        .into_iter()
+        .map(|m| {
+            let sources = m
+                .sources
+                .into_iter()
+                .map(|s| {
+                    let (stale, offline, open_allowed) = if s.source_type == "local_file" {
+                        let (st, off) =
+                            check_local_file_freshness(pools, &s.location, s.path_key.as_deref());
+                        let allow = !is_executable_or_active_content(Path::new(&s.location));
+                        (st, off, allow)
+                    } else {
+                        (false, false, true)
+                    };
+                    SourceCardDto {
+                        source_id: s.source_id,
+                        citation_num: s.citation_num,
+                        source_type: s.source_type,
+                        title: s.title,
+                        location: s.location,
+                        locator_detail: s.locator_detail,
+                        snippet: s.snippet,
+                        quote_span: s.quote_span,
+                        support_level: s.support_level,
+                        stale,
+                        offline,
+                        open_allowed,
+                    }
+                })
+                .collect();
+
+            StoredMessageDto {
+                seq: m.seq,
+                id: m.id,
+                chat_id: m.chat_id,
+                role: m.role,
+                content: m.content,
+                origin_tag: m.origin_tag,
+                lane: m.lane,
+                status: m.status,
+                scrubbed: m.scrubbed,
+                token_count: m.token_count,
+                created_at: m.created_at,
+                sources,
+            }
+        })
+        .collect();
+
+    ChatDetailDto {
+        chat: detail.chat,
+        messages,
+    }
 }
 
 #[tauri::command]
@@ -58,7 +149,7 @@ pub async fn send_message(
     on_event: Channel<ChatStreamEvent>,
 ) -> Result<(), AppError> {
     // send_message() registers a turn CancellationToken and runs the Two-Lane orchestrator streaming to on_event
-    // Called from: frontend/src/features/chat/useChatStream.ts
+    // Called from: frontend/src/shared/lib/tauriClient.ts (streamChatTurn)
     // Connects to: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
     if let Some((_, prev)) = state.active_turns.remove(&chat_id) {
         prev.cancel();
@@ -94,7 +185,7 @@ pub fn list_chats(
     search_query: Option<String>,
 ) -> Result<Vec<ChatSummary>, AppError> {
     // list_chats() returns pinned and recent chats optionally filtered by FTS5 chat history
-    // Called from: frontend/src/features/chat/ChatSidebar.tsx
+    // Called from: frontend/src/features/chat/useChatStore.ts
     // Connects to: storage::repo::chats_repo::list_chats()
     Ok(db_list_chats(&state.pools, search_query.as_deref())?)
 }
@@ -104,10 +195,10 @@ pub fn create_chat(
     state: State<'_, AppState>,
     local_model: Option<String>,
     web_summarizer: Option<String>,
-) -> Result<ChatDetail, AppError> {
+) -> Result<ChatDetailDto, AppError> {
     // create_chat() creates and persists a fresh untainted chat session
-    // Called from: frontend/src/features/chat/{ChatSidebar,useChatStore}.ts
-    // Connects to: storage::repo::chats_repo::{create_chat,get_chat_detail}
+    // Called from: frontend/src/features/chat/useChatStore.ts
+    // Connects to: storage::repo::chats_repo::{create_chat,get_chat_detail} and hydrate_chat_detail_dto()
     let model = local_model
         .filter(|s| !s.trim().is_empty())
         .or_else(|| get_setting_string(&state.pools, "local_model").ok().flatten())
@@ -117,15 +208,17 @@ pub fn create_chat(
         .or_else(|| get_setting_string(&state.pools, "web_summarizer").ok().flatten())
         .unwrap_or_else(|| "local".to_string());
     let summary = db_create_chat(&state.pools, "New Chat", &model, &web_sum, "gemini-2.5-flash")?;
-    Ok(get_chat_detail(&state.pools, &summary.id)?)
+    let detail = get_chat_detail(&state.pools, &summary.id)?;
+    Ok(hydrate_chat_detail_dto(&state.pools, detail))
 }
 
 #[tauri::command]
-pub fn get_chat(state: State<'_, AppState>, chat_id: String) -> Result<ChatDetail, AppError> {
-    // get_chat() loads full messages, verified citation cards, and laneTaint badge for a chat
+pub fn get_chat(state: State<'_, AppState>, chat_id: String) -> Result<ChatDetailDto, AppError> {
+    // get_chat() loads full messages, verified citation cards (with openAllowed), and laneTaint badge for a chat
     // Called from: frontend/src/features/chat/useChatStore.ts
-    // Connects to: storage::repo::chats_repo::get_chat_detail()
-    Ok(get_chat_detail(&state.pools, &chat_id)?)
+    // Connects to: storage::repo::chats_repo::get_chat_detail() and hydrate_chat_detail_dto()
+    let detail = get_chat_detail(&state.pools, &chat_id)?;
+    Ok(hydrate_chat_detail_dto(&state.pools, detail))
 }
 
 #[tauri::command]
@@ -135,15 +228,15 @@ pub fn toggle_pin_chat(
     pinned: bool,
 ) -> Result<(), AppError> {
     // toggle_pin_chat() pins or unpins a saved chat so it stays at the top across reboots
-    // Called from: frontend/src/features/chat/ChatSidebar.tsx
+    // Called from: frontend/src/features/window-shell/OrbCompanion.tsx
     // Connects to: storage::repo::chats_repo::toggle_pin_chat()
     Ok(db_toggle_pin(&state.pools, &chat_id, pinned)?)
 }
 
 #[tauri::command]
 pub fn delete_chat(state: State<'_, AppState>, chat_id: String) -> Result<(), AppError> {
-    // delete_chat() wipes a chat via ON DELETE CASCADE + secure_delete zeroing + WAL truncation
-    // Called from: frontend/src/features/chat/ChatSidebar.tsx
+    // delete_chat() deletes a chat and cascades messages, FTS5 entries, memories, sources, and per-chat rules
+    // Called from: frontend/src/features/window-shell/OrbCompanion.tsx
     // Connects to: storage::repo::chats_repo::delete_chat_cascade()
     if let Some((_, tok)) = state.active_turns.remove(&chat_id) {
         tok.cancel();

@@ -59,7 +59,7 @@ export function App() {
         if (!onboarding.completed) {
           setSuggestedDenies(onboarding.suggestedDenies);
           setShowOnboarding(true);
-          await syncWindowMode("expanded");
+          await syncWindowMode("modal");
         }
 
         const priv = await getPrivacyStatus();

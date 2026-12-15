@@ -16,7 +16,9 @@ use crate::orchestrator::SourceCardDto;
 use crate::state::AppState;
 use lane_local::fs_identity::volume_id_for_path;
 use lane_local::hybrid_ranker::hybrid_search_local;
-use lane_local::indexer::{crawl_all_watched_folders, IndexProgressSnapshot};
+use lane_local::indexer::{
+    crawl_all_watched_folders, sync_recent_top_level_changes, IndexProgressSnapshot,
+};
 use lane_local::path_policy::expand_and_normalize_path;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -30,18 +32,25 @@ use tauri::State;
 use uuid::Uuid;
 
 #[tauri::command]
-pub fn search_files(
+pub async fn search_files(
     state: State<'_, AppState>,
     query: String,
     folder_hint: Option<String>,
     ext: Option<String>,
 ) -> Result<Vec<SourceCardDto>, AppError> {
-    // search_files() powers standalone No-LLM "Find Mode" (§1.1 Job 1, §6.6), registering opaque sourceIds
+    // search_files() syncs brand-new downloads, then runs standalone No-LLM "Find Mode" (§1.1 Job 1, §6.6)
     // Called from: frontend/src/features/search-citations/FindModePanel.tsx
-    // Connects to: hybrid_search_local() in crates/lane-local/src/hybrid_ranker.rs and AppState.find_mode_sources
+    // Connects to: sync_recent_top_level_changes(), hybrid_search_local(), and AppState.find_mode_sources
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
+    sync_recent_top_level_changes(
+        &state.pools,
+        &state.rules,
+        &state.embedder,
+        &state.indexer_state,
+    )
+    .await;
     let rule_snap = state.rules.load();
     let hits = hybrid_search_local(
         &state.pools,
@@ -130,15 +139,18 @@ pub async fn manage_watched_folders(
             }
             let vol = volume_id_for_path(disk_path);
             add_watched_folder(&state.pools, &norm.display_path, &vol, true)?;
+            state.sync_folder_watcher();
             spawn_reindex_task(&state);
         }
         "remove" => {
             let raw = path.ok_or_else(|| AppError::Validation("Missing folder path".to_string()))?;
             let norm = expand_and_normalize_path(&raw);
             remove_watched_folder(&state.pools, &norm.display_path)?;
+            state.sync_folder_watcher();
             execute_retroactive_scrub(&state.pools, &norm.path_key, &[])?;
         }
         "reindex" => {
+            state.sync_folder_watcher();
             spawn_reindex_task(&state);
         }
         _ => {}

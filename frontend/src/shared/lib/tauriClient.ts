@@ -34,6 +34,15 @@ import type {
 
 export const EXPECTED_IPC_API_VERSION = 2;
 
+let activeNativeDialogCount = 0;
+
+export function isNativeDialogOpen(): boolean {
+  // isNativeDialogOpen() reports whether a native Finder/Explorer file picker is open so focus-loss does not auto-minimize
+  // Called from: frontend/src/features/window-shell/OrbCompanion.tsx
+  // Connects to: pickDirectoryDialog() and pickFileDialog() in this file
+  return activeNativeDialogCount > 0;
+}
+
 export async function fetchAppInfo(): Promise<AppInfoDto> {
   // fetchAppInfo() verifies backend IPC apiVersion and fetches recovery banners
   // Called from: frontend/src/app/App.tsx
@@ -45,16 +54,30 @@ export async function pickDirectoryDialog(): Promise<string | null> {
   // pickDirectoryDialog() opens the native macOS Finder / Windows Explorer folder picker
   // Called from: frontend/src/features/{settings/SettingsModal,guardrails/GuardrailsManager,onboarding/OnboardingWizard}.tsx
   // Connects to: @tauri-apps/plugin-dialog (allowed in capabilities/default.json)
-  const selected = await openDialog({ directory: true, multiple: false });
-  return typeof selected === "string" ? selected : null;
+  activeNativeDialogCount += 1;
+  try {
+    const selected = await openDialog({ directory: true, multiple: false });
+    return typeof selected === "string" ? selected : null;
+  } finally {
+    window.setTimeout(() => {
+      activeNativeDialogCount = Math.max(0, activeNativeDialogCount - 1);
+    }, 250);
+  }
 }
 
 export async function pickFileDialog(): Promise<string | null> {
   // pickFileDialog() opens the native OS single-file picker for file-level guardrail rules or backups
   // Called from: frontend/src/features/{guardrails/GuardrailsManager,settings/SettingsModal}.tsx
   // Connects to: @tauri-apps/plugin-dialog
-  const selected = await openDialog({ directory: false, multiple: false });
-  return typeof selected === "string" ? selected : null;
+  activeNativeDialogCount += 1;
+  try {
+    const selected = await openDialog({ directory: false, multiple: false });
+    return typeof selected === "string" ? selected : null;
+  } finally {
+    window.setTimeout(() => {
+      activeNativeDialogCount = Math.max(0, activeNativeDialogCount - 1);
+    }, 250);
+  }
 }
 
 export async function streamChatTurn(

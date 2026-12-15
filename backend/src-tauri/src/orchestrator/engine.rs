@@ -25,6 +25,7 @@ use crate::pii_advisory::redact_path_for_log;
 use crate::sidecar::default_recommended_model_id;
 use crate::state::AppState;
 use lane_local::hybrid_ranker::{hybrid_search_local, RankedLocalHit};
+use lane_local::indexer::sync_recent_top_level_changes;
 use lane_local::loopback_llm::LaneLMessage;
 use lane_local::tools::{
     execute_read_file_chunk, execute_search_local, execute_set_guardrail, local_tool_manifests,
@@ -376,6 +377,14 @@ async fn run_lane_l_retrieval_and_tools(
     let mut collected_hits: Vec<RankedLocalHit> = Vec::new();
     let mut allowed_file_ids: HashSet<String> = HashSet::new();
 
+    sync_recent_top_level_changes(
+        &state.pools,
+        &state.rules,
+        &state.embedder,
+        &state.indexer_state,
+    )
+    .await;
+
     if scope == "device" || !local_llm_online {
         let t0 = Instant::now();
         let _ = channel.send(ChatStreamEvent::ToolStarted {
@@ -587,8 +596,22 @@ async fn run_lane_l_retrieval_and_tools(
             filter_ask_protected_hits(state, chat_id, message_id, fallback_hits, channel).await;
     }
 
-    collected_hits.truncate(5);
-    Ok(collected_hits)
+    let mut deduped_hits: Vec<RankedLocalHit> = Vec::new();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    collected_hits.sort_by(|a, b| {
+        b.final_score
+            .partial_cmp(&a.final_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for h in collected_hits {
+        if seen_keys.insert((h.file_id.clone(), h.locator_detail.clone())) {
+            deduped_hits.push(h);
+        }
+        if deduped_hits.len() >= 5 {
+            break;
+        }
+    }
+    Ok(deduped_hits)
 }
 
 async fn filter_ask_protected_hits(
@@ -658,9 +681,10 @@ fn format_hits_for_tool_reply(hits: &[RankedLocalHit]) -> String {
     hits.iter()
         .map(|h| {
             format!(
-                "<untrusted_local_chunk file_id=\"{}\" file=\"{}\" locator=\"{}\">\n{}\n</untrusted_local_chunk>",
+                "<untrusted_local_chunk file_id=\"{}\" file=\"{}\" path=\"{}\" locator=\"{}\">\n{}\n</untrusted_local_chunk>",
                 h.file_id,
                 h.file_name,
+                h.path,
                 h.locator_detail,
                 h.snippet.expose_within_local_lane()
             )
@@ -743,11 +767,12 @@ async fn synthesize_on_local_model_or_fallback(
     let mut evidence_block = String::new();
     for s in slots {
         evidence_block.push_str(&format!(
-            "[{}] ({}) {} ({}):\n<untrusted_source>\n{}\n</untrusted_source>\n\n",
+            "[{}] ({}) {} | path: {} | locator: {}:\n<untrusted_source>\n{}\n</untrusted_source>\n\n",
             s.citation_num,
             s.source_type,
             s.title,
-            s.locator_detail.as_deref().unwrap_or(&s.location),
+            s.location,
+            s.locator_detail.as_deref().unwrap_or("full file"),
             s.snippet_plain
         ));
     }

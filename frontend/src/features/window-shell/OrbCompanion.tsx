@@ -1,16 +1,19 @@
 // ============================================================================
-// FILE SUMMARY: Choreographed, animated floating Golden Smiley `OrbCompanion`
-// UI: smooth enter/exit spring bloom into and out of the Smiley Orb (waiting
-// for exit transitions before shrinking the native OS window), staggered
-// 38-deg radial chat arc fan-out/fold-in, tactile Orb bounce, cursor-tracking
-// blinking face, draggable header, mode tab transitions, and History drawer.
+// FILE SUMMARY: Clean Fixed-Canvas Golden Smiley `OrbCompanion` Shell.
+// Because the OS transparent window stays fixed at 540x600 while Rust's
+// `spawn_orb_cursor_supervisor` manages native click-through hit regions, the
+// Smiley Orb never jumps or shakes on hover, drag, open, or close, and all
+// transitions run as pure reversible 60fps CSS GPU animations.
 // CONNECTIONS:
 //   - Rendered by: frontend/src/app/App.tsx.
+//   - Listens to: Rust events `orb-hover`, `orb-look`, and `orb-shell-command`
+//     emitted by backend/src-tauri/src/lib.rs.
 //   - Connects to: useAppStore, useChatStore, MessageList, Composer, and all
 //     tool drawers (FindModePanel, PrivacyDashboard, GuardrailsManager,
 //     ModelManager, MemoryDrawer, AuditLogDrawer, SettingsModal).
 // ============================================================================
 
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Cpu,
@@ -27,13 +30,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { deleteChat, togglePinChat } from "../../shared/lib/tauriClient";
+import {
+  deleteChat,
+  isNativeDialogOpen,
+  togglePinChat,
+} from "../../shared/lib/tauriClient";
 import { Composer } from "../chat/Composer";
 import { MessageList } from "../chat/MessageList";
 import { useChatStore } from "../chat/useChatStore";
@@ -44,13 +52,10 @@ import { ModelManager } from "../models/ModelManager";
 import { PrivacyDashboard } from "../privacy/PrivacyDashboard";
 import { FindModePanel } from "../search-citations/FindModePanel";
 import { SettingsModal } from "../settings/SettingsModal";
-import { useAppStore, type ActiveDrawer } from "./useAppStore";
+import { useAppStore, type ActiveDrawer, type OrbVisualMode } from "./useAppStore";
 
 const RING_RADIUS = 122;
 const RING_STEP_DEG = 38;
-const CARD_EXIT_MS = 310;
-const HIST_EXIT_MS = 270;
-const RING_EXIT_MS = 380;
 
 const NAV_TABS: Array<{
   id: ActiveDrawer;
@@ -66,9 +71,9 @@ const NAV_TABS: Array<{
 ];
 
 export function OrbCompanion() {
-  // OrbCompanion() orchestrates smooth open/close spring animations and native OS window morphing around the floating Smiley Orb
+  // OrbCompanion() renders the stationary Smiley Orb, staggered radial chat arc, frosted Chat/Tools card, and History popover
   // Called from: frontend/src/app/App.tsx
-  // Connects to: useAppStore, useChatStore, Tauri window dragging, and all backend-wired feature panels
+  // Connects to: useAppStore, useChatStore, Tauri window drag, and all backend-wired feature drawers
   const {
     activeDrawer,
     activeLocalModel,
@@ -90,38 +95,30 @@ export function OrbCompanion() {
     pendingQueryPreview,
   } = useChatStore();
 
-  const [ringOpen, setRingOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const [chatOpen, setChatOpen] = useState(true);
   const [histOpen, setHistOpen] = useState(false);
   const [selIndex, setSelIndex] = useState(0);
   const [histQuery, setHistQuery] = useState("");
   const [faceOffset, setFaceOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [orbBouncing, setOrbBouncing] = useState(false);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== "undefined" ? window.innerWidth : 560
-  );
 
-  // Choreographed mount + visibility states so enter/exit transitions fully play before window shrink
-  const [cardMounted, setCardMounted] = useState(true);
-  const [cardVisible, setCardVisible] = useState(false);
-  const [histMounted, setHistMounted] = useState(false);
-  const [histVisible, setHistVisible] = useState(false);
-  const [ringMounted, setRingMounted] = useState(false);
-  const [ringExpanded, setRingExpanded] = useState(false);
-
-  const orbRef = useRef<HTMLButtonElement | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
-  const cardExitTimerRef = useRef<number | null>(null);
-  const histExitTimerRef = useRef<number | null>(null);
-  const ringExitTimerRef = useRef<number | null>(null);
   const bounceTimerRef = useRef<number | null>(null);
+  const pointerDownRef = useRef(false);
+  const didDragRef = useRef(false);
   const wheelAccRef = useRef(0);
   const lastWheelRef = useRef(0);
 
-  function triggerOrbBounce(): void {
-    // triggerOrbBounce() plays a brief tactile jelly-bounce on the Smiley Orb when toggling panels
-    // Called from: Orb click, radial pill click, minimize button, and Escape key handler
-    // Connects to: orbBouncing CSS class (.orb-btn.bouncing) in globals.css
+  const hasBlockingModal = Boolean(pendingPermission) || Boolean(pendingQueryPreview);
+  const showMainCard = chatOpen || activeDrawer !== "none" || hasBlockingModal;
+  const showStandaloneHist = !showMainCard && histOpen;
+  const showRadialRing = !showMainCard && !histOpen && hovered;
+
+  const triggerOrbBounce = useCallback((): void => {
+    // triggerOrbBounce() plays a brief tactile jelly-squish on the Smiley Orb when opening or minimizing panels
+    // Called from: Orb click, radial pill click, minimize button, outside-click collapse, and Escape handler
+    // Connects to: .orb-btn.bouncing keyframe in frontend/src/shared/styles/globals.css
     if (bounceTimerRef.current !== null) {
       window.clearTimeout(bounceTimerRef.current);
     }
@@ -130,82 +127,73 @@ export function OrbCompanion() {
       setOrbBouncing(true);
       bounceTimerRef.current = window.setTimeout(() => {
         setOrbBouncing(false);
-      }, 430);
+      }, 390);
     });
-  }
+  }, []);
 
-  function collapseToOrb(): void {
-    // collapseToOrb() minimizes Chat, History, Tool Drawers, and Radial Ring so only the floating Smiley Orb remains
-    // Called from: OS window focus-loss listener, window blur listener, and transparent backdrop clicks in OrbCompanion
-    // Connects to: setChatOpen, setHistOpen, setRingOpen, setDrawer, and triggerOrbBounce()
-    if (pendingPermission || pendingQueryPreview) {
+  const holdHoverOpen = useCallback((): void => {
+    // holdHoverOpen() activates the Orb hover smile, '+' / '×' badges, and radial arc (when minimized)
+    // Called from: Rust 'orb-hover' event and DOM mouseenter handlers
+    // Connects to: hovered state and leaveTimerRef
+    if (pointerDownRef.current) {
       return;
     }
-    if (chatOpen || histOpen || ringOpen || activeDrawer !== "none") {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+    setHovered(true);
+  }, []);
+
+  const scheduleHoverClose = useCallback((): void => {
+    // scheduleHoverClose() folds the radial arc smoothly 320ms after the cursor leaves the Orb/ring area
+    // Called from: Rust 'orb-hover' event and DOM mouseleave handlers
+    // Connects to: hovered state
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+    }
+    leaveTimerRef.current = window.setTimeout(() => {
+      setHovered(false);
+    }, 320);
+  }, []);
+
+  const collapseToOrb = useCallback((): void => {
+    // collapseToOrb() folds Chat, History, Tool Drawers, and Radial Ring smoothly back into the Smiley Orb
+    // Called from: window focus-loss listener, backdrop click, Escape key, and tray collapse event
+    // Connects to: setChatOpen, setHistOpen, setHovered, setDrawer, and triggerOrbBounce()
+    if (hasBlockingModal || isNativeDialogOpen() || pointerDownRef.current) {
+      return;
+    }
+    if (chatOpen || histOpen || activeDrawer !== "none") {
       triggerOrbBounce();
       setHistOpen(false);
-      setRingOpen(false);
+      setHovered(false);
       setDrawer("none");
       setChatOpen(false);
     }
-  }
+  }, [hasBlockingModal, chatOpen, histOpen, activeDrawer, setDrawer, triggerOrbBounce]);
 
+  // Sync active hit-testing mode to Rust (no OS window resize ever occurs!)
   useEffect(() => {
-    let unlistenFocus: (() => void) | null = null;
-    let disposed = false;
+    const nextMode: OrbVisualMode = hasBlockingModal
+      ? "modal"
+      : showMainCard
+      ? "expanded"
+      : showStandaloneHist
+      ? "history"
+      : showRadialRing
+      ? "ring"
+      : "orb";
+    void syncWindowMode(nextMode);
+  }, [
+    hasBlockingModal,
+    showMainCard,
+    showStandaloneHist,
+    showRadialRing,
+    syncWindowMode,
+  ]);
 
-    function handleWindowBlur(): void {
-      // handleWindowBlur() collapses the companion to the Smiley Orb when the user clicks outside onto another app or desktop
-      // Called from: window 'blur' event and Tauri onFocusChanged(false) listener
-      // Connects to: collapseToOrb() in OrbCompanion
-      collapseToOrb();
-    }
-
-    void getCurrentWindow()
-      .onFocusChanged(({ payload: focused }) => {
-        if (!focused && !disposed) {
-          handleWindowBlur();
-        }
-      })
-      .then((unlisten) => {
-        if (disposed) {
-          unlisten();
-        } else {
-          unlistenFocus = unlisten;
-        }
-      })
-      .catch(() => {
-        // Fallback to standard DOM blur listener below
-      });
-
-    window.addEventListener("blur", handleWindowBlur);
-    return () => {
-      disposed = true;
-      window.removeEventListener("blur", handleWindowBlur);
-      if (unlistenFocus) {
-        unlistenFocus();
-      }
-    };
-  }, [chatOpen, histOpen, ringOpen, activeDrawer, pendingPermission, pendingQueryPreview, setDrawer]);
-
-  useEffect(() => {
-    function updateViewportSize(): void {
-      // updateViewportSize() tracks live WebView innerWidth so spring-in animations begin right after OS window expansion
-      // Called from: ResizeObserver and window resize listener in OrbCompanion
-      // Connects to: viewportWidth state guarding enter animations
-      setViewportWidth(window.innerWidth);
-    }
-
-    updateViewportSize();
-    const ro = new ResizeObserver(() => updateViewportSize());
-    ro.observe(document.documentElement);
-    window.addEventListener("resize", updateViewportSize);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", updateViewportSize);
-    };
-  }, []);
-
+  // Keep radial slot selection aligned with activeChatId
   useEffect(() => {
     if (!activeChatId || chats.length === 0) {
       return;
@@ -216,168 +204,78 @@ export function OrbCompanion() {
     }
   }, [activeChatId, chats]);
 
-  const showMainCard =
-    chatOpen ||
-    activeDrawer !== "none" ||
-    Boolean(pendingPermission) ||
-    Boolean(pendingQueryPreview);
-
-  const wantStandaloneHist = !showMainCard && histOpen;
-  const wantRadialRing = !showMainCard && !histOpen && ringOpen;
-
-  // 1. Choreograph Main Chat/Tools Card enter & exit (spring out of Orb / fold back into Orb)
+  // Subscribe once to Rust's 30Hz native hover, cursor eye-tracking, and tray/shortcut commands
   useEffect(() => {
-    if (cardExitTimerRef.current !== null) {
-      window.clearTimeout(cardExitTimerRef.current);
-      cardExitTimerRef.current = null;
-    }
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
 
-    if (showMainCard) {
-      if (viewportWidth < 460) {
+    void listen<boolean>("orb-hover", (ev) => {
+      if (disposed || pointerDownRef.current) {
         return;
       }
-      setCardMounted(true);
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => {
-          setCardVisible(true);
-        });
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
-    }
+      if (ev.payload) {
+        holdHoverOpen();
+      } else {
+        scheduleHoverClose();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
-    setCardVisible(false);
-    if (cardMounted) {
-      cardExitTimerRef.current = window.setTimeout(() => {
-        setCardMounted(false);
-      }, CARD_EXIT_MS);
-    }
+    void listen<{ x: number; y: number }>("orb-look", (ev) => {
+      if (!disposed && !pointerDownRef.current) {
+        setFaceOffset({ x: ev.payload.x, y: ev.payload.y });
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
+    void listen<string>("orb-shell-command", (ev) => {
+      if (disposed) {
+        return;
+      }
+      if (ev.payload === "open") {
+        triggerOrbBounce();
+        setHistOpen(false);
+        setChatOpen(true);
+      } else if (ev.payload === "collapse") {
+        triggerOrbBounce();
+        setHistOpen(false);
+        setHovered(false);
+        setDrawer("none");
+        setChatOpen(false);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
     return () => {
-      if (cardExitTimerRef.current !== null) {
-        window.clearTimeout(cardExitTimerRef.current);
+      disposed = true;
+      for (const fn of unlisteners) {
+        fn();
       }
     };
-  }, [showMainCard, viewportWidth, cardMounted]);
+  }, [holdHoverOpen, scheduleHoverClose, setDrawer, triggerOrbBounce]);
 
-  // 2. Choreograph Standalone Right-Click History Popover enter & exit
+  // Collapse to Smiley Orb on outside click (OS window blur) and step back on Escape
   useEffect(() => {
-    if (histExitTimerRef.current !== null) {
-      window.clearTimeout(histExitTimerRef.current);
-      histExitTimerRef.current = null;
+    let disposed = false;
+    let unlistenFocus: (() => void) | null = null;
+
+    function handleBlur(): void {
+      // handleBlur() minimizes panels to the Smiley Orb when the user clicks into another app or the desktop
+      // Called from: Tauri onFocusChanged(false) and window 'blur' event
+      // Connects to: collapseToOrb()
+      collapseToOrb();
     }
 
-    if (wantStandaloneHist) {
-      if (viewportWidth < 310) {
-        return;
-      }
-      setHistMounted(true);
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => {
-          setHistVisible(true);
-        });
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
-    }
-
-    setHistVisible(false);
-    if (histMounted) {
-      histExitTimerRef.current = window.setTimeout(() => {
-        setHistMounted(false);
-      }, HIST_EXIT_MS);
-    }
-    return () => {
-      if (histExitTimerRef.current !== null) {
-        window.clearTimeout(histExitTimerRef.current);
-      }
-    };
-  }, [wantStandaloneHist, viewportWidth, histMounted]);
-
-  // 3. Choreograph 38-deg Radial Recent-Chats Arc fan-out & fold-back
-  useEffect(() => {
-    if (ringExitTimerRef.current !== null) {
-      window.clearTimeout(ringExitTimerRef.current);
-      ringExitTimerRef.current = null;
-    }
-
-    if (wantRadialRing) {
-      if (viewportWidth < 360) {
-        return;
-      }
-      setRingMounted(true);
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => {
-          setRingExpanded(true);
-        });
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
-    }
-
-    setRingExpanded(false);
-    if (ringMounted) {
-      ringExitTimerRef.current = window.setTimeout(() => {
-        setRingMounted(false);
-      }, RING_EXIT_MS);
-    }
-    return () => {
-      if (ringExitTimerRef.current !== null) {
-        window.clearTimeout(ringExitTimerRef.current);
-      }
-    };
-  }, [wantRadialRing, viewportWidth, ringMounted]);
-
-  // 4. Keep OS window large enough while any exit animation is still finishing, then shrink cleanly
-  useEffect(() => {
-    if (showMainCard || cardMounted) {
-      void syncWindowMode("expanded");
-    } else if (wantStandaloneHist || histMounted) {
-      void syncWindowMode("history");
-    } else if (wantRadialRing || ringMounted) {
-      void syncWindowMode("ring");
-    } else {
-      void syncWindowMode("orb");
-    }
-  }, [
-    showMainCard,
-    cardMounted,
-    wantStandaloneHist,
-    histMounted,
-    wantRadialRing,
-    ringMounted,
-    syncWindowMode,
-  ]);
-
-  useEffect(() => {
-    function handleWindowMouseMove(e: MouseEvent): void {
-      // handleWindowMouseMove() tracks pointer direction so the golden Orb's eyes & smile look toward the user's cursor
-      // Called from: window mousemove event listener inside OrbCompanion
-      // Connects to: faceOffset transform style on .orb-face
-      const el = orbRef.current;
-      if (!el) {
-        return;
-      }
-      const r = el.getBoundingClientRect();
-      const dx = e.clientX - (r.left + r.width / 2);
-      const dy = e.clientY - (r.top + r.height / 2);
-      const dist = Math.hypot(dx, dy) || 1;
-      const mag = Math.min(6.5, dist / 28);
-      setFaceOffset({ x: (dx / dist) * mag, y: (dy / dist) * mag });
-    }
-
-    function handleEscapeKey(e: KeyboardEvent): void {
-      // handleEscapeKey() steps cleanly back: History -> Tool Drawer -> Chat Box -> idle floating Orb
-      // Called from: window keydown event listener inside OrbCompanion
-      // Connects to: setHistOpen, setDrawer, setChatOpen, and triggerOrbBounce()
+    function handleKeyDown(e: KeyboardEvent): void {
+      // handleKeyDown() steps cleanly back on Escape: History -> Drawer -> Chat -> Smiley Orb
+      // Called from: window keydown listener
+      // Connects to: setHistOpen, setDrawer, and collapseToOrb()
       if (e.key !== "Escape") {
         return;
       }
@@ -386,83 +284,93 @@ export function OrbCompanion() {
       } else if (activeDrawer !== "none") {
         setDrawer("none");
       } else if (chatOpen) {
-        triggerOrbBounce();
-        setChatOpen(false);
+        collapseToOrb();
       }
     }
 
-    window.addEventListener("mousemove", handleWindowMouseMove);
-    window.addEventListener("keydown", handleEscapeKey);
+    void getCurrentWindow()
+      .onFocusChanged(({ payload: focused }) => {
+        if (!focused && !disposed) {
+          handleBlur();
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenFocus = fn;
+      })
+      .catch(() => {});
+
+    window.addEventListener("blur", handleBlur);
+    window.addEventListener("keydown", handleKeyDown);
     return () => {
-      window.removeEventListener("mousemove", handleWindowMouseMove);
-      window.removeEventListener("keydown", handleEscapeKey);
+      disposed = true;
+      window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("keydown", handleKeyDown);
+      if (unlistenFocus) {
+        unlistenFocus();
+      }
     };
-  }, [activeDrawer, histOpen, chatOpen, setDrawer]);
+  }, [collapseToOrb, histOpen, activeDrawer, chatOpen, setDrawer]);
 
-  function holdRingOpen(): void {
-    // holdRingOpen() fans out the radial recent-chat arc and hover badges while hovering the Orb
-    // Called from: onMouseEnter on Orb, radial ring, quick-new '+', and close '×' buttons
-    // Connects to: ringOpen state and leaveTimerRef
-    if (leaveTimerRef.current !== null) {
-      window.clearTimeout(leaveTimerRef.current);
-      leaveTimerRef.current = null;
-    }
-    setRingOpen(true);
-  }
-
-  function scheduleRingClose(): void {
-    // scheduleRingClose() schedules smooth fold-back of the radial arc 420ms after cursor leaves the Orb dock
-    // Called from: onMouseLeave on Orb, radial ring, quick-new '+', and close '×' buttons
-    // Connects to: ringOpen state
-    if (leaveTimerRef.current !== null) {
-      window.clearTimeout(leaveTimerRef.current);
-    }
-    leaveTimerRef.current = window.setTimeout(() => {
-      setRingOpen(false);
-    }, 420);
-  }
-
-  function startThresholdWindowDrag(startX: number, startY: number): void {
-    // startThresholdWindowDrag() initiates native OS window drag after pointer moves >= 5px (preserving clicks)
-    // Called from: handleOrbPointerDown() and handleHeaderDrag()
+  function beginThresholdDrag(startX: number, startY: number): void {
+    // beginThresholdDrag() hands off smooth native OS dragging once pointer moves >= 5px while suppressing post-drag clicks
+    // Called from: handleOrbMouseDown() and handleHeaderMouseDown()
     // Connects to: getCurrentWindow().startDragging()
+    pointerDownRef.current = true;
+    didDragRef.current = false;
+
     function onMove(ev: MouseEvent): void {
-      // onMove() checks pointer delta and hands off dragging to the OS window manager
+      // onMove() checks screen-space movement threshold and starts OS window drag
       // Called from: temporary window mousemove listener
       // Connects to: getCurrentWindow().startDragging()
       if (Math.hypot(ev.screenX - startX, ev.screenY - startY) >= 5) {
-        cleanup();
-        setRingOpen(false);
+        didDragRef.current = true;
+        finishListeners(true);
+        setHovered(false);
         void getCurrentWindow().startDragging();
       }
     }
 
-    function cleanup(): void {
-      // cleanup() removes temporary drag listeners when mouse button releases
-      // Called from: onMove and window mouseup
-      // Connects to: window event listeners
+    function finishListeners(wasDragged: boolean): void {
+      // finishListeners() cleans up temporary mousemove/mouseup listeners after click or drag handoff
+      // Called from: onMove and onUp
+      // Connects to: window event listeners and pointerDownRef
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("mouseup", onUp);
+      if (wasDragged) {
+        window.setTimeout(() => {
+          pointerDownRef.current = false;
+        }, 200);
+      } else {
+        pointerDownRef.current = false;
+      }
+    }
+
+    function onUp(): void {
+      // onUp() releases pointer-down state when user clicked without dragging
+      // Called from: temporary window mouseup listener
+      // Connects to: finishListeners()
+      finishListeners(false);
     }
 
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("mouseup", onUp);
   }
 
-  function handleOrbPointerDown(e: ReactMouseEvent<HTMLButtonElement>): void {
-    // handleOrbPointerDown() allows dragging the companion anywhere on screen by grabbing the Smiley Orb
-    // Called from: Orb button onMouseDown
-    // Connects to: startThresholdWindowDrag()
+  function handleOrbMouseDown(e: ReactMouseEvent<HTMLButtonElement>): void {
+    // handleOrbMouseDown() starts drag detection when pressing the left mouse button on the Smiley Orb
+    // Called from: Smiley Orb button onMouseDown
+    // Connects to: beginThresholdDrag()
     if (e.button !== 0) {
       return;
     }
-    startThresholdWindowDrag(e.screenX, e.screenY);
+    beginThresholdDrag(e.screenX, e.screenY);
   }
 
-  function handleHeaderDrag(e: ReactMouseEvent<HTMLElement>): void {
-    // handleHeaderDrag() allows dragging the companion by its frosted glass header bar (ignoring button clicks)
-    // Called from: Chat/Tool card header onMouseDown
-    // Connects to: startThresholdWindowDrag()
+  function handleHeaderMouseDown(e: ReactMouseEvent<HTMLElement>): void {
+    // handleHeaderMouseDown() lets users drag the companion by empty space on the frosted header bar
+    // Called from: Main card header onMouseDown
+    // Connects to: beginThresholdDrag()
     if (e.button !== 0) {
       return;
     }
@@ -470,23 +378,23 @@ export function OrbCompanion() {
     if (target?.closest("button, input, textarea, a")) {
       return;
     }
-    startThresholdWindowDrag(e.screenX, e.screenY);
+    beginThresholdDrag(e.screenX, e.screenY);
   }
 
   function handleRingWheel(e: ReactWheelEvent<HTMLDivElement>): void {
-    // handleRingWheel() rotates the 38-deg radial recent-chat arc on mouse wheel scroll
-    // Called from: Orb dock container onWheel
+    // handleRingWheel() rotates the 38-deg radial recent-chat arc on mouse-wheel scroll
+    // Called from: root container onWheel
     // Connects to: selIndex and selectChat()
-    if (!ringExpanded || chats.length <= 1) {
+    if (!showRadialRing || chats.length <= 1) {
       return;
     }
     const now = Date.now();
-    if (now - lastWheelRef.current < 240) {
+    if (now - lastWheelRef.current < 220) {
       wheelAccRef.current = 0;
       return;
     }
     wheelAccRef.current += e.deltaY;
-    if (Math.abs(wheelAccRef.current) < 48) {
+    if (Math.abs(wheelAccRef.current) < 45) {
       return;
     }
     const dir = wheelAccRef.current > 0 ? 1 : -1;
@@ -498,9 +406,9 @@ export function OrbCompanion() {
   }
 
   function relativeRingOffset(index: number): number {
-    // relativeRingOffset() computes circular slot offset from the active chat on the radial arc
-    // Called from: radial slot render loop in OrbCompanion
-    // Connects to: .orb-slot transform rotation math
+    // relativeRingOffset() computes shortest circular slot offset from the active chat on the radial arc
+    // Called from: radial chat pills render loop
+    // Connects to: .orb-slot rotation angle calculation
     const n = chats.length;
     if (n === 0) {
       return 0;
@@ -510,15 +418,14 @@ export function OrbCompanion() {
   }
 
   async function handlePillClick(index: number, chatId: string): Promise<void> {
-    // handlePillClick() opens/toggles Chat Box when clicking the lit active pill, or rotates another chat to active
+    // handlePillClick() opens the Chat Box when clicking the lit active pill, or rotates another pill to front
     // Called from: radial .orb-pill button onClick
     // Connects to: selectChat(), setChatOpen(), and triggerOrbBounce()
     if (index === selIndex) {
       triggerOrbBounce();
       setDrawer("none");
       setHistOpen(false);
-      setRingOpen(false);
-      setChatOpen((prev) => !prev);
+      setChatOpen(true);
     } else {
       setSelIndex(index);
       await selectChat(chatId);
@@ -527,15 +434,15 @@ export function OrbCompanion() {
 
   async function handleHistorySearch(val: string): Promise<void> {
     // handleHistorySearch() runs live FTS5 search across persisted chats in app.db
-    // Called from: History panel search input onChange
+    // Called from: History search input onChange
     // Connects to: useChatStore.refreshChatList()
     setHistQuery(val);
     await refreshChatList(val.trim() || undefined);
   }
 
   async function handleDeleteChatFromHistory(chatId: string): Promise<void> {
-    // handleDeleteChatFromHistory() deletes a saved chat and seamlessly selects the next available conversation
-    // Called from: Trash button inside the History drawer
+    // handleDeleteChatFromHistory() deletes a saved chat and selects the next remaining conversation
+    // Called from: Trash icon inside the History list
     // Connects to: deleteChat() -> backend/src-tauri/src/commands/chat.rs
     await deleteChat(chatId);
     await refreshChatList(histQuery.trim() || undefined);
@@ -550,8 +457,8 @@ export function OrbCompanion() {
   }
 
   function renderHistoryListContent() {
-    // renderHistoryListContent() renders the searchable, pinnable SQLite conversation list for both overlay and standalone History modes
-    // Called from: Expanded History slide-over and standalone Right-Click History bubble
+    // renderHistoryListContent() renders the searchable, pinnable SQLite conversation list
+    // Called from: in-card History view and standalone Right-Click History popover
     // Connects to: startNewChat(), selectChat(), togglePinChat(), and handleDeleteChatFromHistory()
     return (
       <>
@@ -622,7 +529,9 @@ export function OrbCompanion() {
               >
                 <div className="truncate font-medium text-slate-100">{c.title}</div>
                 <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
-                  <span>{c.laneTaint === "local_touched" ? "🔒 Local-touched" : "✨ Clean lane"}</span>
+                  <span>
+                    {c.laneTaint === "local_touched" ? "🔒 Local-touched" : "✨ Clean lane"}
+                  </span>
                   {c.isPinned && <span className="text-amber-300">• Pinned</span>}
                 </div>
               </button>
@@ -659,7 +568,7 @@ export function OrbCompanion() {
   }
 
   const activeChatTitle = chats[selIndex]?.title ?? "GeneralBot";
-  const isIdleMinimized = !showMainCard && !cardMounted && !histOpen && !histMounted && !ringOpen;
+  const isIdleMinimized = !showMainCard && !showStandaloneHist && !hovered;
   const activeTabKey = histOpen ? "history" : activeDrawer;
 
   return (
@@ -672,221 +581,206 @@ export function OrbCompanion() {
         }
       }}
     >
-      {/* Fluid, Clip-Proof Frosted-Glass Chat & Tools Card with choreographed spring enter/exit */}
-      {cardMounted && (
-        <section
-          aria-label="GeneralBot Companion"
-          className={`orb-glass-chat absolute left-3.5 right-[98px] top-3.5 bottom-[84px] z-30 flex min-w-0 flex-col overflow-hidden text-slate-100 ${
-            cardVisible ? "is-open" : showMainCard ? "" : "is-closing"
-          }`}
+      {/* Frosted-Glass Chat & Tools Card (pure CSS GPU bloom out of / fold into the Orb) */}
+      <section
+        aria-label="GeneralBot Companion"
+        aria-hidden={!showMainCard}
+        className={`orb-glass-chat absolute left-3.5 right-[94px] top-3.5 bottom-[82px] z-30 flex min-w-0 flex-col overflow-hidden text-slate-100 ${
+          showMainCard ? "is-open" : ""
+        }`}
+      >
+        <header
+          onMouseDown={handleHeaderMouseDown}
+          className="flex cursor-grab items-center justify-between gap-2 border-b border-indigo-300/15 bg-white/[0.03] px-3.5 py-2.5 active:cursor-grabbing"
         >
-          {/* Draggable Top Header Bar */}
-          <header
-            onMouseDown={handleHeaderDrag}
-            className="flex cursor-grab items-center justify-between gap-2 border-b border-indigo-300/15 bg-white/[0.03] px-3.5 py-2.5 active:cursor-grabbing"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-xs font-semibold text-slate-100">
-                  {activeChatTitle}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDrawer("models")}
-                title="Click to inspect local AI & Web summarizer status"
-                className="mt-0.5 inline-flex max-w-full items-center gap-1.5 rounded-full text-[10px] text-indigo-200/75 transition hover:text-amber-200"
-              >
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    localRuntimeOnline ? "bg-emerald-400" : "bg-amber-400"
-                  }`}
-                />
-                <span className="truncate">
-                  {localRuntimeOnline
-                    ? `🔒 ${activeLocalModel}`
-                    : "⚡ Instant File Find ready (Ollama offline)"}{" "}
-                  • Web: {webSummarizer === "gemini" ? "Gemini" : "Local"}
-                </span>
-              </button>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-semibold text-slate-100">
+              {activeChatTitle}
             </div>
+            <button
+              type="button"
+              onClick={() => setDrawer("models")}
+              title="Inspect local AI & Web summarizer status"
+              className="mt-0.5 inline-flex max-w-full items-center gap-1.5 rounded-full text-[10px] text-indigo-200/75 transition hover:text-amber-200"
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  localRuntimeOnline ? "bg-emerald-400" : "bg-amber-400"
+                }`}
+              />
+              <span className="truncate">
+                {localRuntimeOnline
+                  ? `🔒 ${activeLocalModel}`
+                  : "⚡ Instant File Find ready (Ollama offline)"}{" "}
+                • Web: {webSummarizer === "gemini" ? "Gemini" : "Local"}
+              </span>
+            </button>
+          </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={async () => {
+                await startNewChat();
+                setHistOpen(false);
+                setDrawer("none");
+                setChatOpen(true);
+              }}
+              title="New Chat"
+              aria-label="Start new chat"
+              className="flex h-7 items-center gap-1 rounded-full border border-indigo-400/30 bg-indigo-500/20 px-2.5 text-[11px] font-medium text-indigo-100 transition hover:bg-indigo-500 hover:text-white"
+            >
+              <Plus className="h-3 w-3" />
+              <span>New</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setHistOpen((h) => !h)}
+              title="Saved Chats (or Right-click Orb)"
+              aria-label="Toggle saved chat history"
+              className={`flex h-7 items-center gap-1 rounded-full px-2 text-[11px] transition ${
+                histOpen
+                  ? "bg-amber-400/20 text-amber-200 ring-1 ring-amber-300/40"
+                  : "text-slate-300 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+              <span className="text-[10px] font-semibold">{chats.length}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={collapseToOrb}
+              title="Minimize to Smiley Orb (Esc)"
+              aria-label="Minimize to Smiley Orb"
+              className="flex h-7 w-7 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </header>
+
+        <nav
+          aria-label="Companion modes"
+          className="flex items-center gap-1 border-b border-indigo-300/10 bg-black/20 px-2.5 py-1.5"
+        >
+          {NAV_TABS.map((tab) => {
+            const isActive = !histOpen && activeDrawer === tab.id;
+            return (
               <button
+                key={tab.id}
                 type="button"
-                onClick={async () => {
-                  await startNewChat();
+                title={tab.title}
+                onClick={() => {
                   setHistOpen(false);
-                  setDrawer("none");
-                  setChatOpen(true);
+                  if (tab.id === "none") {
+                    setDrawer("none");
+                    setChatOpen(true);
+                  } else {
+                    setDrawer(tab.id);
+                  }
                 }}
-                title="New Chat"
-                aria-label="Start new chat"
-                className="flex h-7 items-center gap-1 rounded-full border border-indigo-400/30 bg-indigo-500/20 px-2.5 text-[11px] font-medium text-indigo-100 transition hover:bg-indigo-500 hover:text-white"
-              >
-                <Plus className="h-3 w-3" />
-                <span>New</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setHistOpen((h) => !h)}
-                title="Saved Chats (or Right-click Orb)"
-                aria-label="Toggle saved chat history"
-                className={`flex h-7 items-center gap-1 rounded-full px-2 text-[11px] transition ${
-                  histOpen
-                    ? "bg-amber-400/20 text-amber-200 ring-1 ring-amber-300/40"
-                    : "text-slate-300 hover:bg-white/10 hover:text-white"
+                className={`flex flex-1 items-center justify-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-medium transition-all duration-200 ${
+                  isActive
+                    ? "bg-indigo-500/90 text-white shadow-sm"
+                    : "text-slate-300 hover:bg-white/[0.07] hover:text-white"
                 }`}
               >
-                <History className="h-3.5 w-3.5" />
-                <span className="text-[10px] font-semibold">{chats.length}</span>
+                {tab.id === "none" && <MessageSquare className="h-3 w-3" />}
+                {tab.id === "find" && <FolderSearch className="h-3 w-3 text-amber-300" />}
+                {tab.id === "guardrails" && <ShieldAlert className="h-3 w-3 text-amber-300" />}
+                {tab.id === "privacy" && <Shield className="h-3 w-3 text-emerald-300" />}
+                {tab.id === "models" && <Cpu className="h-3 w-3 text-sky-300" />}
+                {tab.id === "settings" && <Settings className="h-3 w-3" />}
+                <span>{tab.label}</span>
               </button>
+            );
+          })}
+        </nav>
 
-              <button
-                type="button"
-                onClick={() => {
-                  triggerOrbBounce();
-                  setHistOpen(false);
-                  setDrawer("none");
-                  setChatOpen(false);
-                }}
-                title="Minimize to floating Smiley Orb (Esc)"
-                aria-label="Minimize to floating Orb"
-                className="flex h-7 w-7 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </header>
+        <div
+          key={activeTabKey}
+          className="orb-tab-panel relative flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          {histOpen ? (
+            <div className="flex h-full flex-col">{renderHistoryListContent()}</div>
+          ) : (
+            <>
+              {activeDrawer === "find" && <FindModePanel />}
+              {activeDrawer === "privacy" && <PrivacyDashboard />}
+              {activeDrawer === "guardrails" && <GuardrailsManager />}
+              {activeDrawer === "models" && <ModelManager />}
+              {activeDrawer === "memories" && <MemoryDrawer />}
+              {activeDrawer === "audit" && <AuditLogDrawer />}
+              {activeDrawer === "settings" && <SettingsModal />}
 
-          {/* Interactive Mode & Tool Navigation Pill Strip */}
-          <nav
-            aria-label="Companion modes"
-            className="flex items-center gap-1 border-b border-indigo-300/10 bg-black/20 px-2.5 py-1.5"
-          >
-            {NAV_TABS.map((tab) => {
-              const isActive = !histOpen && activeDrawer === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  title={tab.title}
-                  onClick={() => {
-                    setHistOpen(false);
-                    if (tab.id === "none") {
-                      setDrawer("none");
-                      setChatOpen(true);
-                    } else {
-                      setDrawer(tab.id);
-                    }
-                  }}
-                  className={`flex flex-1 items-center justify-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-medium transition-all duration-200 ${
-                    isActive
-                      ? "bg-indigo-500/90 text-white shadow-sm"
-                      : "text-slate-300 hover:bg-white/[0.07] hover:text-white"
-                  }`}
-                >
-                  {tab.id === "none" && <MessageSquare className="h-3 w-3" />}
-                  {tab.id === "find" && <FolderSearch className="h-3 w-3 text-amber-300" />}
-                  {tab.id === "guardrails" && <ShieldAlert className="h-3 w-3 text-amber-300" />}
-                  {tab.id === "privacy" && <Shield className="h-3 w-3 text-emerald-300" />}
-                  {tab.id === "models" && <Cpu className="h-3 w-3 text-sky-300" />}
-                  {tab.id === "settings" && <Settings className="h-3 w-3" />}
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Animated Tab Body: History Overlay OR Active Feature Drawer OR Live Two-Lane Chat */}
-          <div
-            key={activeTabKey}
-            className="orb-tab-panel relative flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
-            {histOpen ? (
-              <div className="flex h-full flex-col">{renderHistoryListContent()}</div>
-            ) : (
-              <>
-                {activeDrawer === "find" && <FindModePanel />}
-                {activeDrawer === "privacy" && <PrivacyDashboard />}
-                {activeDrawer === "guardrails" && <GuardrailsManager />}
-                {activeDrawer === "models" && <ModelManager />}
-                {activeDrawer === "memories" && <MemoryDrawer />}
-                {activeDrawer === "audit" && <AuditLogDrawer />}
-                {activeDrawer === "settings" && <SettingsModal />}
-
-                {activeDrawer === "none" && (
-                  <>
-                    <MessageList />
-                    <Composer />
-                  </>
-                )}
-              </>
-            )}
-          </div>
-        </section>
-      )}
+              {activeDrawer === "none" && (
+                <>
+                  <MessageList />
+                  <Composer />
+                </>
+              )}
+            </>
+          )}
+        </div>
+      </section>
 
       {/* Standalone Right-Click Frosted History Popover (when Chat Box is minimized) */}
-      {histMounted && (
-        <aside
-          aria-label="Saved Chat History"
-          className={`orb-glass-hist absolute left-3.5 right-[92px] top-3.5 bottom-[88px] z-40 flex min-w-0 flex-col overflow-hidden text-slate-100 ${
-            histVisible ? "is-open" : wantStandaloneHist ? "" : "is-closing"
-          }`}
-        >
-          {renderHistoryListContent()}
-        </aside>
-      )}
+      <aside
+        aria-label="Saved Chat History"
+        aria-hidden={!showStandaloneHist}
+        className={`orb-glass-hist absolute left-[172px] right-[88px] top-[114px] bottom-[82px] z-40 flex min-w-0 flex-col overflow-hidden text-slate-100 ${
+          showStandaloneHist ? "is-open" : ""
+        }`}
+      >
+        {renderHistoryListContent()}
+      </aside>
 
-      {/* Bottom-Right Anchored Expressive Golden Smiley Orb + Radial Recent-Chats Arc */}
+      {/* Stationary Bottom-Right Golden Smiley Orb + 38-deg Radial Recent-Chats Arc */}
       <div
-        className={`orb-dock absolute right-[60px] bottom-[60px] h-0 w-0 ${
-          ringOpen ? "open" : ""
+        className={`orb-dock absolute right-[58px] bottom-[58px] h-0 w-0 ${
+          hovered ? "open" : ""
         } ${showMainCard ? "chatting" : ""} ${isStreaming ? "thinking" : ""} ${
           isIdleMinimized ? "idle" : ""
         }`}
       >
-        {/* 38-deg Staggered Radial Recent-Chats Arc (fans out & folds back smoothly) */}
-        {ringMounted && (
-          <div onMouseEnter={holdRingOpen} onMouseLeave={scheduleRingClose}>
-            {chats.map((c, idx) => {
-              const d = relativeRingOffset(idx);
-              const inArc = d >= 0 && d <= 2;
-              const visible = ringExpanded && inArc;
-              const angle = 180 + RING_STEP_DEG * d;
-              const transform = visible
-                ? `rotate(${angle}deg) translateX(${RING_RADIUS}px) rotate(${-angle}deg)`
-                : `rotate(${angle}deg) translateX(0px) rotate(${-angle}deg)`;
-              const opacity = visible ? [1, 0.78, 0.48][d] : 0;
-              const delayMs = visible ? d * 55 : (2 - Math.min(2, Math.max(0, d))) * 35;
+        {/* Staggered 38-deg Radial Recent-Chats Arc */}
+        <div onMouseEnter={holdHoverOpen} onMouseLeave={scheduleHoverClose}>
+          {chats.map((c, idx) => {
+            const d = relativeRingOffset(idx);
+            const visible = showRadialRing && d >= 0 && d <= 2;
+            const angle = 180 + RING_STEP_DEG * d;
+            const transform = visible
+              ? `rotate(${angle}deg) translateX(${RING_RADIUS}px) rotate(${-angle}deg)`
+              : `rotate(${angle}deg) translateX(0px) rotate(${-angle}deg)`;
+            const opacity = visible ? [1, 0.78, 0.48][d] : 0;
+            const delayMs = visible ? d * 50 : (2 - Math.min(2, Math.max(0, d))) * 30;
 
-              return (
-                <div
-                  key={c.id}
-                  className={`orb-slot ${visible ? "show" : ""} ${d === 0 ? "active" : ""}`}
-                  style={{
-                    transform,
-                    opacity,
-                    filter: d === 2 && visible ? "blur(0.4px)" : "none",
-                    transitionDelay: `${delayMs}ms`,
-                  }}
+            return (
+              <div
+                key={c.id}
+                className={`orb-slot ${visible ? "show" : ""} ${d === 0 ? "active" : ""}`}
+                style={{
+                  transform,
+                  opacity,
+                  filter: d === 2 && visible ? "blur(0.4px)" : "none",
+                  transitionDelay: `${delayMs}ms`,
+                }}
+              >
+                <button
+                  type="button"
+                  tabIndex={visible ? 0 : -1}
+                  onClick={() => void handlePillClick(idx, c.id)}
+                  className="orb-pill"
                 >
-                  <button
-                    type="button"
-                    tabIndex={visible ? 0 : -1}
-                    onClick={() => void handlePillClick(idx, c.id)}
-                    className="orb-pill"
-                  >
-                    <i className="orb-pill-dot" />
-                    <span className="truncate">{c.title}</span>
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                  <i className="orb-pill-dot" />
+                  <span className="truncate">{c.title}</span>
+                </button>
+              </div>
+            );
+          })}
+        </div>
 
         {/* Hover-revealed Quick '+' New Chat Badge */}
         <button
@@ -894,14 +788,13 @@ export function OrbCompanion() {
           className="orb-quick-new"
           aria-label="Start a new chat"
           title="New Chat"
-          onMouseEnter={holdRingOpen}
-          onMouseLeave={scheduleRingClose}
+          onMouseEnter={holdHoverOpen}
+          onMouseLeave={scheduleHoverClose}
           onClick={async (e) => {
             e.stopPropagation();
             triggerOrbBounce();
             await startNewChat();
             setHistOpen(false);
-            setRingOpen(false);
             setDrawer("none");
             setChatOpen(true);
           }}
@@ -909,25 +802,27 @@ export function OrbCompanion() {
           +
         </button>
 
-        {/* Expressive Golden Smiley Orb Button */}
+        {/* Stationary Expressive Golden Smiley Orb Button */}
         <button
-          ref={orbRef}
           type="button"
           className={`orb-btn ${orbBouncing ? "bouncing" : ""}`}
           title="Click to toggle chat • Hover & scroll for recent chats • Right-click for history • Drag to move"
           aria-label="GeneralBot Orb companion. Click to toggle chat, hover for recent chats, right-click for history, drag to move."
-          onMouseEnter={holdRingOpen}
-          onMouseLeave={scheduleRingClose}
-          onFocus={holdRingOpen}
-          onMouseDown={handleOrbPointerDown}
+          onMouseEnter={holdHoverOpen}
+          onMouseLeave={scheduleHoverClose}
+          onFocus={holdHoverOpen}
+          onMouseDown={handleOrbMouseDown}
           onClick={() => {
+            if (didDragRef.current) {
+              didDragRef.current = false;
+              return;
+            }
             triggerOrbBounce();
             if (activeDrawer !== "none") {
               setDrawer("none");
               setChatOpen(true);
             } else {
               setHistOpen(false);
-              setRingOpen(false);
               setChatOpen((prev) => !prev);
             }
           }}
@@ -955,8 +850,8 @@ export function OrbCompanion() {
           className="orb-close-x"
           aria-label="Close and quit GeneralBot"
           title="Quit GeneralBot"
-          onMouseEnter={holdRingOpen}
-          onMouseLeave={scheduleRingClose}
+          onMouseEnter={holdHoverOpen}
+          onMouseLeave={scheduleHoverClose}
           onClick={(e) => {
             e.stopPropagation();
             void quitApplication();

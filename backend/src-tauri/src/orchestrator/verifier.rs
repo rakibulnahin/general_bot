@@ -74,7 +74,8 @@ pub fn is_executable_or_active_content(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         let safe_doc_exts = [
             "pdf", "md", "txt", "docx", "pptx", "xlsx", "xls", "ods", "csv", "tsv", "png", "jpg",
-            "jpeg", "webp", "gif", "json", "yaml", "toml",
+            "jpeg", "webp", "gif", "avif", "heic", "svg", "bmp", "tiff", "ico", "mp3", "mp4",
+            "mov", "wav", "rtf", "log", "xml", "yml", "html", "htm", "json", "yaml", "toml",
         ];
         if !safe_doc_exts.contains(&ext.as_str()) {
             if let Ok(meta) = fs::metadata(path) {
@@ -130,17 +131,50 @@ pub fn verify_and_build_sources(
     raw_answer: &str,
     slots: &[CandidateSourceSlot],
 ) -> (String, Vec<StoredSourceRow>, Vec<SourceCardDto>) {
-    // verify_and_build_sources() strips invalid [n] citations and computes Level-2 claim support & quote spans
+    // verify_and_build_sources() strips invalid [n] citations, prunes uncited noise slots, renumbers [1..M], and computes Level-2 grounding
     // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
     // Connects to: StoredSourceRow (persisted in app.db) and SourceCardDto (streamed to React UI)
     let slot_map: HashMap<u32, &CandidateSourceSlot> =
         slots.iter().map(|s| (s.citation_num, s)).collect();
 
+    // Collect valid cited slot numbers in order of first appearance in the model's answer
+    let mut cited_order: Vec<u32> = Vec::new();
+    for caps in CITATION_RE.captures_iter(raw_answer) {
+        let num = caps[1].parse::<u32>().unwrap_or(0);
+        if slot_map.contains_key(&num) && !cited_order.contains(&num) {
+            cited_order.push(num);
+        }
+    }
+
+    // If the model explicitly cited specific sources (e.g. [3]), keep ONLY those cited sources and renumber cleanly [1..M]
+    let selected_slots: Vec<(&CandidateSourceSlot, u32)> = if !cited_order.is_empty() {
+        cited_order
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, old_num)| slot_map.get(old_num).map(|s| (*s, (idx + 1) as u32)))
+            .collect()
+    } else {
+        let mut seen_locs = std::collections::HashSet::new();
+        let mut kept = Vec::new();
+        for s in slots {
+            if seen_locs.insert(s.location.clone()) {
+                let new_num = (kept.len() + 1) as u32;
+                kept.push((s, new_num));
+            }
+        }
+        kept
+    };
+
+    let renumber_map: HashMap<u32, u32> = selected_slots
+        .iter()
+        .map(|(s, new_num)| (s.citation_num, *new_num))
+        .collect();
+
     let cleaned_answer = CITATION_RE
         .replace_all(raw_answer, |caps: &regex::Captures<'_>| {
             let num = caps[1].parse::<u32>().unwrap_or(0);
-            if slot_map.contains_key(&num) {
-                format!("[{num}]")
+            if let Some(new_num) = renumber_map.get(&num) {
+                format!("[{new_num}]")
             } else {
                 String::new()
             }
@@ -156,8 +190,8 @@ pub fn verify_and_build_sources(
     let mut stored_rows = Vec::new();
     let mut ui_cards = Vec::new();
 
-    for slot in slots {
-        let tag = format!("[{}]", slot.citation_num);
+    for (slot, display_num) in selected_slots {
+        let tag = format!("[{display_num}]");
         let citing_sentences: Vec<&str> = sentences
             .iter()
             .copied()
@@ -183,7 +217,7 @@ pub fn verify_and_build_sources(
         stored_rows.push(StoredSourceRow {
             source_id: source_id.clone(),
             message_id: message_id.to_string(),
-            citation_num: slot.citation_num,
+            citation_num: display_num,
             source_type: slot.source_type.clone(),
             title: slot.title.clone(),
             location: slot.location.clone(),
@@ -197,7 +231,7 @@ pub fn verify_and_build_sources(
 
         ui_cards.push(SourceCardDto {
             source_id,
-            citation_num: slot.citation_num,
+            citation_num: display_num,
             source_type: slot.source_type.clone(),
             title: slot.title.clone(),
             location: slot.location.clone(),

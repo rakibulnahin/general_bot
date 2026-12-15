@@ -20,10 +20,10 @@
       {
         "label": "main",
         "title": "GeneralBot",
-        "width": 560,
+        "width": 540,
         "height": 600,
-        "minWidth": 132,
-        "minHeight": 132,
+        "minWidth": 540,
+        "minHeight": 600,
         "decorations": false,
         "transparent": true,
         "shadow": false,

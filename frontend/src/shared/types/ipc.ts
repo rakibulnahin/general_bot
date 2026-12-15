@@ -10,7 +10,15 @@
 export type LanePlan = "local" | "web" | "hybrid";
 export type WebSummarizerMode = "local" | "gemini";
 export type SearchScope = "auto" | "device" | "web";
-export type WindowMode = "orb" | "ring" | "history" | "expanded" | "pill" | "tray" | "quit";
+export type WindowMode =
+  | "orb"
+  | "ring"
+  | "history"
+  | "expanded"
+  | "modal"
+  | "pill"
+  | "tray"
+  | "quit";
 export type PrivacyMode = "standard" | "strict";
 export type SupportLevel = "supported" | "weak" | "unchecked";
 

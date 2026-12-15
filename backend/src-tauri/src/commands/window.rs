@@ -1,152 +1,70 @@
 // ============================================================================
-// FILE SUMMARY: Always-on-Top Window Mode Controller (`Expanded` 410x620 <->
-// `CollapsedPill` 280x46 <-> `Tray`, plus Solid Window chrome toggle and Quit)
-// and Safe `open_source(sourceId, mode)` handler enforcing Reveal-only on
-// executables/scripts/bundles and TOCTOU identity verification (§6.3-B, §8.2).
+// FILE SUMMARY: Fixed-Canvas Always-on-Top Orb Window Mode & Hit-Region
+// Controller (`orb` | `ring` | `history` | `expanded` | `modal` | `tray` |
+// `quit`) — eliminating dynamic OS window resizing so the Smiley Orb never
+// jumps or shakes — plus Safe `open_source(sourceId, mode)` enforcing
+// Reveal-only on executables/scripts/bundles and TOCTOU verification (§6.3-B).
 // CONNECTIONS:
-//   - Invoked by: frontend/src/features/window-shell/{TitleBar,CollapsedPill}.tsx
+//   - Invoked by: frontend/src/features/window-shell/{useAppStore,OrbCompanion}.tsx
 //     and frontend/src/features/search-citations/SourceCardList.tsx.
+//   - Updates: AppState.hit_mode read by `spawn_orb_cursor_supervisor` in lib.rs.
 //   - Calls: tauri_plugin_opener::OpenerExt, crates/lane-local/src/{path_policy,fs_identity}.rs,
 //     src-tauri/src/orchestrator/verifier.rs, and crates/storage/src/repo/chats_repo.rs.
 // ============================================================================
 
 use crate::error::AppError;
 use crate::orchestrator::verifier::is_executable_or_active_content;
-use crate::state::AppState;
+use crate::state::{
+    AppState, HIT_MODE_EXPANDED, HIT_MODE_HISTORY, HIT_MODE_MODAL, HIT_MODE_ORB, HIT_MODE_RING,
+    HIT_MODE_TRAY,
+};
 use lane_local::fs_identity::open_and_verify_identity;
 use lane_local::path_policy::PathVerdict;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use storage::repo::chats_repo::get_source_by_id;
 use storage::repo::index_repo::get_existing_file_state;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, State};
 use tauri_plugin_opener::OpenerExt;
 
-static RESIZE_GENERATION: AtomicU64 = AtomicU64::new(0);
+pub const CANVAS_WIDTH: f64 = 540.0;
+pub const CANVAS_HEIGHT: f64 = 600.0;
 
-pub fn resize_window_anchored_bottom_right(
-    win: &tauri::WebviewWindow,
-    target_w: f64,
-    target_h: f64,
-) {
-    // resize_window_anchored_bottom_right() smoothly tweens (ease-out, ~240ms) the transparent window to the target size, keeping the bottom-right Orb stationary and on-screen
-    // Called from: set_window_mode() in commands/window.rs and toggle_expanded_or_pill() in lib.rs
-    // Connects to: Tauri WebviewWindow::set_size() and set_position() from a short-lived animation thread
-    let scale = win.scale_factor().unwrap_or(1.0);
-    let (Ok(os), Ok(op)) = (win.outer_size(), win.outer_position()) else {
-        resize_window_instant(win, target_w, target_h);
-        return;
-    };
-
-    let new_w = (target_w * scale).round() as i32;
-    let new_h = (target_h * scale).round() as i32;
-    let start_w = os.width as i32;
-    let start_h = os.height as i32;
-    if start_w == new_w && start_h == new_h {
-        return;
-    }
-
-    // Final (clamped) top-left for the target size, anchored on the current bottom-right corner
-    let mut end_x = op.x + (start_w - new_w);
-    let mut end_y = op.y + (start_h - new_h);
-    if let Ok(Some(mon)) = win.current_monitor() {
-        let mp = mon.position();
-        let ms = mon.size();
-        let pad_x = (8.0 * scale).round() as i32;
-        let top_pad = (28.0 * scale).round() as i32;
-        let bot_pad = (12.0 * scale).round() as i32;
-        let min_x = mp.x + pad_x;
-        let min_y = mp.y + top_pad;
-        let max_x = (mp.x + ms.width as i32 - new_w - pad_x).max(min_x);
-        let max_y = (mp.y + ms.height as i32 - new_h - bot_pad).max(min_y);
-        end_x = end_x.clamp(min_x, max_x);
-        end_y = end_y.clamp(min_y, max_y);
-    }
-
-    let gen = RESIZE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let win = win.clone();
-    let (sx, sy) = (op.x, op.y);
-    std::thread::spawn(move || {
-        // animation thread: cancelled automatically when a newer resize request bumps RESIZE_GENERATION
-        // Called from: resize_window_anchored_bottom_right()
-        // Connects to: WebviewWindow::set_size() and set_position()
-        const STEPS: i32 = 16;
-        for i in 1..=STEPS {
-            if RESIZE_GENERATION.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            let t = i as f64 / STEPS as f64;
-            let e = 1.0 - (1.0 - t).powi(3); // easeOutCubic
-            let lerp = |a: i32, b: i32| a + ((b - a) as f64 * e).round() as i32;
-            let w = lerp(start_w, new_w).max(1) as u32;
-            let h = lerp(start_h, new_h).max(1) as u32;
-            let x = lerp(sx, end_x);
-            let y = lerp(sy, end_y);
-            let growing = new_w > start_w || new_h > start_h;
-            if growing {
-                let _ = win.set_position(PhysicalPosition::new(x, y));
-                let _ = win.set_size(PhysicalSize::new(w, h));
-            } else {
-                let _ = win.set_size(PhysicalSize::new(w, h));
-                let _ = win.set_position(PhysicalPosition::new(x, y));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-    });
+pub fn enforce_fixed_canvas_size(win: &tauri::WebviewWindow) {
+    // enforce_fixed_canvas_size() locks the transparent overlay window to 540x600 once at startup
+    // Called from: initialize_orb_window_placement() in backend/src-tauri/src/lib.rs
+    // Connects to: Tauri WebviewWindow::set_size()
+    let _ = win.set_size(LogicalSize::new(CANVAS_WIDTH, CANVAS_HEIGHT));
 }
 
-pub fn resize_window_instant(win: &tauri::WebviewWindow, target_w: f64, target_h: f64) {
-    // resize_window_instant() resizes without animation (used at startup before the window is visible to the user)
-    // Called from: clamp_window_to_visible_monitors() in lib.rs and resize_window_anchored_bottom_right() fallback
-    // Connects to: Tauri WebviewWindow::set_size() and set_position()
-    RESIZE_GENERATION.fetch_add(1, Ordering::SeqCst);
+pub fn nudge_top_left_on_panel_open(win: &tauri::WebviewWindow, min_visible_left_logical: f64) {
+    // nudge_top_left_on_panel_open() slides the canvas inside top/left monitor edges ONLY if the user dragged the Orb off the top-left corner
+    // Called from: set_window_mode() when opening 'expanded', 'modal', or 'history' (never on 'orb' or 'ring' hover!)
+    // Connects to: WebviewWindow::outer_position(), current_monitor(), and set_position()
+    let (Ok(pos), Ok(Some(mon))) = (win.outer_position(), win.current_monitor()) else {
+        return;
+    };
     let scale = win.scale_factor().unwrap_or(1.0);
-    let old_size = win.outer_size().ok();
-    let old_pos = win.outer_position().ok();
-
-    let new_phys_w = (target_w * scale).round() as i32;
-    let new_phys_h = (target_h * scale).round() as i32;
-
-    if let (Some(os), Some(op)) = (old_size, old_pos) {
-        let mut next_x = op.x + (os.width as i32 - new_phys_w);
-        let mut next_y = op.y + (os.height as i32 - new_phys_h);
-
-        if let Ok(Some(mon)) = win.current_monitor() {
-            let mp = mon.position();
-            let ms = mon.size();
-            let pad_x = (8.0 * scale).round() as i32;
-            let top_pad = (28.0 * scale).round() as i32;
-            let bot_pad = (12.0 * scale).round() as i32;
-            let min_x = mp.x + pad_x;
-            let min_y = mp.y + top_pad;
-            let max_x = (mp.x + ms.width as i32 - new_phys_w - pad_x).max(min_x);
-            let max_y = (mp.y + ms.height as i32 - new_phys_h - bot_pad).max(min_y);
-            next_x = next_x.clamp(min_x, max_x);
-            next_y = next_y.clamp(min_y, max_y);
-        }
-
-        // If growing, move position before or immediately with set_size so left/top edges never clip off-screen
-        let growing = new_phys_w > os.width as i32 || new_phys_h > os.height as i32;
-        if growing {
-            let _ = win.set_position(PhysicalPosition::new(next_x, next_y));
-            let _ = win.set_size(LogicalSize::new(target_w, target_h));
-        } else {
-            let _ = win.set_size(LogicalSize::new(target_w, target_h));
-            let _ = win.set_position(PhysicalPosition::new(next_x, next_y));
-        }
-    } else {
-        let _ = win.set_size(LogicalSize::new(target_w, target_h));
+    let mp = mon.position();
+    // Allow transparent left margin up to min_visible_left_logical to overhang, keeping the opened card 100% visible
+    let min_x = mp.x + ((8.0 - min_visible_left_logical) * scale).round() as i32;
+    let min_y = mp.y + (26.0 * scale).round() as i32;
+    let next_x = pos.x.max(min_x);
+    let next_y = pos.y.max(min_y);
+    if next_x != pos.x || next_y != pos.y {
+        let _ = win.set_position(PhysicalPosition::new(next_x, next_y));
     }
 }
 
 #[tauri::command]
 pub fn set_window_mode(
     app: AppHandle,
-    mode: String, // "orb" | "ring" | "history" | "expanded" | "pill" | "tray" | "quit"
+    state: State<'_, AppState>,
+    mode: String, // "orb" | "ring" | "history" | "expanded" | "modal" | "pill" | "tray" | "quit"
 ) -> Result<(), AppError> {
-    // set_window_mode() morphs the always-on-top Orb window between idle Orb, Radial Ring, History Popover, Expanded Chat, Tray, or CleanQuit
-    // Called from: frontend/src/features/window-shell/useAppStore.ts and OrbCompanion.tsx
-    // Connects to: resize_window_anchored_bottom_right() and RunEvent::Exit in lib.rs
+    // set_window_mode() updates the click-through hit-testing region without resizing the OS window
+    // Called from: frontend/src/features/window-shell/useAppStore.ts
+    // Connects to: AppState.hit_mode -> spawn_orb_cursor_supervisor() in backend/src-tauri/src/lib.rs
     if mode == "quit" {
         app.exit(0);
         return Ok(());
@@ -158,28 +76,42 @@ pub fn set_window_mode(
 
     match mode.as_str() {
         "orb" | "pill" => {
+            state.hit_mode.store(HIT_MODE_ORB, Ordering::SeqCst);
             let _ = win.show();
             let _ = win.set_always_on_top(true);
-            resize_window_anchored_bottom_right(&win, 136.0, 136.0);
         }
         "ring" => {
+            // Pure hit-region update: zero set_size / set_position / set_focus so hover never jumps or steals focus
+            state.hit_mode.store(HIT_MODE_RING, Ordering::SeqCst);
             let _ = win.show();
             let _ = win.set_always_on_top(true);
-            resize_window_anchored_bottom_right(&win, 410.0, 310.0);
         }
         "history" => {
+            state.hit_mode.store(HIT_MODE_HISTORY, Ordering::SeqCst);
             let _ = win.show();
             let _ = win.set_always_on_top(true);
-            resize_window_anchored_bottom_right(&win, 360.0, 500.0);
+            nudge_top_left_on_panel_open(&win, 170.0);
+            let _ = win.set_ignore_cursor_events(false);
             let _ = win.set_focus();
         }
         "tray" => {
+            state.hit_mode.store(HIT_MODE_TRAY, Ordering::SeqCst);
             let _ = win.hide();
         }
-        _ => {
+        "modal" => {
+            state.hit_mode.store(HIT_MODE_MODAL, Ordering::SeqCst);
             let _ = win.show();
             let _ = win.set_always_on_top(true);
-            resize_window_anchored_bottom_right(&win, 560.0, 600.0);
+            nudge_top_left_on_panel_open(&win, 0.0);
+            let _ = win.set_ignore_cursor_events(false);
+            let _ = win.set_focus();
+        }
+        _ => {
+            state.hit_mode.store(HIT_MODE_EXPANDED, Ordering::SeqCst);
+            let _ = win.show();
+            let _ = win.set_always_on_top(true);
+            nudge_top_left_on_panel_open(&win, 0.0);
+            let _ = win.set_ignore_cursor_events(false);
             let _ = win.set_focus();
         }
     }

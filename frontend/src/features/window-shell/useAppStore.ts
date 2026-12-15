@@ -1,7 +1,7 @@
 // ============================================================================
-// FILE SUMMARY: Global Zustand store managing the Orb window state (`orb` |
-// `ring` | `history` | `expanded`), initial boot window synchronization, active
-// tool drawer, search scope, interactive prompt prefill, and live model status.
+// FILE SUMMARY: Global Zustand store managing the fixed-canvas Orb hit-region
+// mode (`orb` | `ring` | `history` | `expanded` | `modal`), active tool drawer,
+// search scope, interactive prompt prefill, and live local model health.
 // CONNECTIONS:
 //   - Used by: frontend/src/app/App.tsx, OrbCompanion.tsx, MessageList.tsx,
 //     Composer.tsx, and feature drawers.
@@ -23,11 +23,10 @@ export type ActiveDrawer =
   | "audit"
   | "settings";
 
-export type OrbVisualMode = "orb" | "ring" | "history" | "expanded";
+export type OrbVisualMode = "orb" | "ring" | "history" | "expanded" | "modal";
 
 interface AppStoreState {
-  windowVisualMode: OrbVisualMode;
-  hasSyncedWindowOnce: boolean;
+  windowVisualMode: OrbVisualMode | null;
   activeDrawer: ActiveDrawer;
   scope: SearchScope;
   composerPrefill: string;
@@ -44,8 +43,7 @@ interface AppStoreState {
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
-  windowVisualMode: "expanded",
-  hasSyncedWindowOnce: false,
+  windowVisualMode: null,
   activeDrawer: "none",
   scope: "auto",
   composerPrefill: "",
@@ -56,7 +54,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setDrawer: (drawer: ActiveDrawer) => {
     // setDrawer() opens or toggles a tool panel (Find, Privacy, Guardrails, Models, Memory, Audit, Settings)
     // Called from: OrbCompanion.tsx, MessageList.tsx, and drawer close buttons across frontend/src/features/**
-    // Connects to: OrbCompanion.tsx glass drawer surface
+    // Connects to: OrbCompanion.tsx frosted glass drawer surface
     set((s) => ({
       activeDrawer: drawer === "none" ? "none" : s.activeDrawer === drawer ? "none" : drawer,
     }));
@@ -84,14 +82,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   syncWindowMode: async (mode: OrbVisualMode) => {
-    // syncWindowMode() resizes the transparent Tauri window anchored on the bottom-right Orb and always enforces size on boot
+    // syncWindowMode() updates the Rust click-through hit region whenever the visible Orb state changes
     // Called from: OrbCompanion.tsx and App.tsx
     // Connects to: setWindowModeIpc() -> backend/src-tauri/src/commands/window.rs
-    const state = get();
-    if (state.hasSyncedWindowOnce && state.windowVisualMode === mode) {
+    if (get().windowVisualMode === mode) {
       return;
     }
-    set({ windowVisualMode: mode, hasSyncedWindowOnce: true });
+    set({ windowVisualMode: mode });
     await setWindowModeIpc(mode as WindowMode);
   },
 

@@ -1,8 +1,9 @@
 // ============================================================================
 // FILE SUMMARY: Tauri v2 Desktop Application Builder, Single-Instance Lock,
-// System Tray / Menu Bar, Global Hotkey (`Cmd/Ctrl+Shift+Space`), Monitor-Bounds
-// Clamping, Startup Crash Recovery (§6.1), Idle LLM/Embedder Watchdog, and
-// CleanQuit WAL Truncation Hook.
+// System Tray / Menu Bar, Global Hotkey (`Cmd/Ctrl+Shift+Space`), Fixed-Canvas
+// Placement, Native Hit-Region Click-Through & Unfocused Hover Supervisor,
+// Live `FolderWatcher` Lifecycle, Startup Crash Recovery (§6.1), Idle LLM /
+// Embedder Watchdog, and CleanQuit WAL Truncation Hook.
 // CONNECTIONS:
 //   - Entry point called by: backend/src-tauri/src/main.rs.
 //   - Wires together: src-tauri/src/{state,approval_gate,error,key_store,
@@ -19,8 +20,12 @@ pub mod sidecar;
 pub mod state;
 
 use chrono::Utc;
-use lane_local::indexer::{crawl_all_watched_folders, spawn_debounced_watcher};
-use state::AppState;
+use commands::window::{enforce_fixed_canvas_size, CANVAS_HEIGHT, CANVAS_WIDTH};
+use lane_local::indexer::{crawl_all_watched_folders, FolderWatcher};
+use state::{
+    AppState, HIT_MODE_EXPANDED, HIT_MODE_HISTORY, HIT_MODE_MODAL, HIT_MODE_ORB, HIT_MODE_RING,
+    HIT_MODE_TRAY,
+};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use storage::backup::create_online_backup;
@@ -31,7 +36,7 @@ use storage::repo::settings_repo::get_setting_string;
 use storage::scrub::execute_retroactive_scrub;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, PhysicalPosition, RunEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 pub fn run_desktop_app() {
@@ -59,7 +64,7 @@ pub fn run_desktop_app() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        toggle_expanded_or_pill(app);
+                        toggle_orb_panel_from_shortcut(app);
                     }
                 })
                 .build(),
@@ -68,7 +73,8 @@ pub fn run_desktop_app() {
             setup_app_state_and_background_tasks(app.handle())?;
             setup_system_tray(app.handle())?;
             register_default_hotkey(app.handle());
-            clamp_window_to_visible_monitors(app.handle());
+            initialize_orb_window_placement(app.handle());
+            spawn_orb_cursor_supervisor(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -127,9 +133,9 @@ pub fn run_desktop_app() {
 }
 
 fn setup_app_state_and_background_tasks(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    // setup_app_state_and_background_tasks() runs §6.1 Steps 2-9 startup recovery, rule reconciliation, watcher, and idle watchdog
+    // setup_app_state_and_background_tasks() runs §6.1 Steps 2-9 startup recovery, rule reconciliation, live FolderWatcher, and idle watchdog
     // Called from: Tauri Builder .setup() closure in backend/src-tauri/src/lib.rs
-    // Connects to: AppState::initialize(), heal_interrupted_messages(), execute_retroactive_scrub(), and spawn_debounced_watcher()
+    // Connects to: AppState::initialize(), heal_interrupted_messages(), execute_retroactive_scrub(), and FolderWatcher::start()
     let data_dir = app.path().app_data_dir()?;
     let resource_dir = app.path().resource_dir().ok();
     let extractor_bin = resource_dir
@@ -154,14 +160,20 @@ fn setup_app_state_and_background_tasks(app: &AppHandle) -> Result<(), Box<dyn s
     reconcile_global_denies_on_boot(&state);
     create_daily_snapshot_if_due(&state);
 
+    // Start the persistent OS filesystem watcher and store its handle on AppState so folder additions sync immediately
     {
         let pools = state.pools.clone();
         let rules = state.rules.clone();
         let embedder = state.embedder.clone();
         let idx_state = state.indexer_state.clone();
         let cancel = state.app_cancel.child_token();
+        let watcher_slot_app = app.clone();
         tauri::async_runtime::spawn(async move {
-            spawn_debounced_watcher(pools, rules, embedder, idx_state, cancel);
+            if let Ok(watcher) = FolderWatcher::start(pools, rules, embedder, idx_state, cancel) {
+                if let Some(st) = watcher_slot_app.try_state::<AppState>() {
+                    let _ = st.folder_watcher.set(watcher);
+                }
+            }
         });
     }
 
@@ -242,10 +254,17 @@ fn spawn_idle_resource_watchdog(app: AppHandle) {
 fn setup_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // setup_system_tray() registers the macOS Menu Bar / Windows System Tray icon and lifecycle actions
     // Called from: Tauri Builder .setup() closure in backend/src-tauri/src/lib.rs
-    // Connects to: focus_main_window(), toggle_expanded_or_pill(), and app.exit(0)
+    // Connects to: focus_main_window(), collapse_to_orb_from_tray(), and app.exit(0)
     let open_item = MenuItem::with_id(app, "open", "Open GeneralBot", true, None::<&str>)?;
-    let pill_item = MenuItem::with_id(app, "pill", "Collapse to Floating Pill", true, None::<&str>)?;
-    let pause_item = MenuItem::with_id(app, "toggle_idx", "Pause / Resume Indexing", true, None::<&str>)?;
+    let pill_item =
+        MenuItem::with_id(app, "pill", "Minimize to Smiley Orb", true, None::<&str>)?;
+    let pause_item = MenuItem::with_id(
+        app,
+        "toggle_idx",
+        "Pause / Resume Indexing",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit GeneralBot", true, None::<&str>)?;
 
     let menu = Menu::with_items(app, &[&open_item, &pill_item, &pause_item, &quit_item])?;
@@ -254,12 +273,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => focus_main_window(app),
-            "pill" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    commands::window::resize_window_anchored_bottom_right(&win, 136.0, 136.0);
-                }
-            }
+            "pill" => collapse_to_orb_from_tray(app),
             "toggle_idx" => {
                 if let Some(st) = app.try_state::<AppState>() {
                     let cur = st.indexer_state.paused.load(Ordering::Relaxed);
@@ -280,7 +294,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
 fn register_default_hotkey(app: &AppHandle) {
     // register_default_hotkey() registers Cmd/Ctrl+Shift+Space without crashing if another app owns it (§8.2)
     // Called from: Tauri Builder .setup() closure in backend/src-tauri/src/lib.rs
-    // Connects to: tauri_plugin_global_shortcut handler -> toggle_expanded_or_pill()
+    // Connects to: tauri_plugin_global_shortcut handler -> toggle_orb_panel_from_shortcut()
     let mods = if cfg!(target_os = "macos") {
         Modifiers::SUPER | Modifiers::SHIFT
     } else {
@@ -291,45 +305,58 @@ fn register_default_hotkey(app: &AppHandle) {
 }
 
 fn focus_main_window(app: &AppHandle) {
-    // focus_main_window() shows, pins always-on-top, and focuses the main floating Orb window
+    // focus_main_window() reveals and focuses the Chat panel inside the fixed Orb overlay window
     // Called from: single-instance callback and Tray menu "open" in backend/src-tauri/src/lib.rs
-    // Connects to: WebviewWindow("main")
+    // Connects to: WebviewWindow("main") and 'orb-shell-command' frontend event
+    if let Some(st) = app.try_state::<AppState>() {
+        st.hit_mode.store(HIT_MODE_EXPANDED, Ordering::SeqCst);
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_always_on_top(true);
-        commands::window::resize_window_anchored_bottom_right(&win, 560.0, 600.0);
+        let _ = win.set_ignore_cursor_events(false);
         let _ = win.set_focus();
     }
+    let _ = app.emit("orb-shell-command", "open");
 }
 
-fn toggle_expanded_or_pill(app: &AppHandle) {
-    // toggle_expanded_or_pill() toggles between compact floating Orb (136x136) and Expanded (560x600)
-    // Called from: global hotkey handler in backend/src-tauri/src/lib.rs
-    // Connects to: commands::window::resize_window_anchored_bottom_right()
+fn collapse_to_orb_from_tray(app: &AppHandle) {
+    // collapse_to_orb_from_tray() folds panels down to just the floating Smiley Orb
+    // Called from: Tray menu "pill" in backend/src-tauri/src/lib.rs
+    // Connects to: AppState.hit_mode and 'orb-shell-command' frontend event
+    if let Some(st) = app.try_state::<AppState>() {
+        st.hit_mode.store(HIT_MODE_ORB, Ordering::SeqCst);
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
-        let scale = win.scale_factor().unwrap_or(1.0);
-        let logical_h = win
-            .inner_size()
-            .map(|s| s.height as f64 / scale)
-            .unwrap_or(600.0);
-        if logical_h < 220.0 {
-            commands::window::resize_window_anchored_bottom_right(&win, 560.0, 600.0);
-            let _ = win.set_focus();
-        } else {
-            commands::window::resize_window_anchored_bottom_right(&win, 136.0, 136.0);
-        }
+        let _ = win.set_always_on_top(true);
+    }
+    let _ = app.emit("orb-shell-command", "collapse");
+}
+
+fn toggle_orb_panel_from_shortcut(app: &AppHandle) {
+    // toggle_orb_panel_from_shortcut() toggles between idle Smiley Orb and Expanded Chat on Cmd/Ctrl+Shift+Space
+    // Called from: global hotkey handler in backend/src-tauri/src/lib.rs
+    // Connects to: focus_main_window() and collapse_to_orb_from_tray()
+    let cur_mode = app
+        .try_state::<AppState>()
+        .map(|st| st.hit_mode.load(Ordering::SeqCst))
+        .unwrap_or(HIT_MODE_EXPANDED);
+    if cur_mode == HIT_MODE_EXPANDED {
+        collapse_to_orb_from_tray(app);
+    } else {
+        focus_main_window(app);
     }
 }
 
-fn clamp_window_to_visible_monitors(app: &AppHandle) {
-    // clamp_window_to_visible_monitors() enforces initial 560x600 expanded size and clamps inside visible screen bounds (§8.2)
+fn initialize_orb_window_placement(app: &AppHandle) {
+    // initialize_orb_window_placement() sets the fixed 540x600 canvas once at boot and ensures the Smiley Orb is on a visible monitor
     // Called from: Tauri Builder .setup() closure in backend/src-tauri/src/lib.rs
-    // Connects to: commands::window::resize_window_anchored_bottom_right(), available_monitors(), and set_position()
+    // Connects to: enforce_fixed_canvas_size() and WebviewWindow::available_monitors()
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    commands::window::resize_window_instant(&win, 560.0, 600.0);
+    enforce_fixed_canvas_size(&win);
     let Ok(pos) = win.outer_position() else {
         return;
     };
@@ -340,27 +367,163 @@ fn clamp_window_to_visible_monitors(app: &AppHandle) {
         return;
     }
 
-    let on_any_screen = monitors.iter().any(|m| {
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let pw = (CANVAS_WIDTH * scale).round() as i32;
+    let ph = (CANVAS_HEIGHT * scale).round() as i32;
+    let orb_cx = pos.x + pw - (58.0 * scale).round() as i32;
+    let orb_cy = pos.y + ph - (58.0 * scale).round() as i32;
+
+    let orb_on_any_screen = monitors.iter().any(|m| {
         let mp = m.position();
         let ms = m.size();
-        pos.x >= mp.x
-            && pos.y >= mp.y
-            && pos.x < (mp.x + ms.width as i32 - 120)
-            && pos.y < (mp.y + ms.height as i32 - 80)
+        orb_cx >= mp.x + 20
+            && orb_cy >= mp.y + 40
+            && orb_cx <= mp.x + ms.width as i32 - 20
+            && orb_cy <= mp.y + ms.height as i32 - 20
     });
 
-    if !on_any_screen {
+    if !orb_on_any_screen {
         if let Ok(Some(primary)) = win.primary_monitor() {
-            let scale = win.scale_factor().unwrap_or(1.0);
-            let pw = (560.0 * scale).round() as i32;
-            let ph = (600.0 * scale).round() as i32;
             let mp = primary.position();
             let ms = primary.size();
-            let safe_x = (mp.x + ms.width as i32 - pw - 28).max(mp.x + 16);
-            let safe_y = (mp.y + ms.height as i32 - ph - 96).max(mp.y + 36);
+            let safe_x = (mp.x + ms.width as i32 - pw - (24.0 * scale).round() as i32).max(mp.x + 12);
+            let safe_y =
+                (mp.y + ms.height as i32 - ph - (88.0 * scale).round() as i32).max(mp.y + 32);
             let _ = win.set_position(PhysicalPosition::new(safe_x, safe_y));
         }
     }
+}
+
+fn is_cursor_inside_active_region(mode: u8, lx: f64, ly: f64, win_w: f64, win_h: f64) -> bool {
+    // is_cursor_inside_active_region() computes exact logical hit-testing for click-through vs interactive UI surfaces
+    // Called from: spawn_orb_cursor_supervisor() in backend/src-tauri/src/lib.rs
+    // Connects to: WebviewWindow::set_ignore_cursor_events()
+    let ocx = win_w - 58.0;
+    let ocy = win_h - 58.0;
+    let dist_orb = ((lx - ocx).powi(2) + (ly - ocy).powi(2)).sqrt();
+    let in_orb = dist_orb <= 56.0;
+
+    match mode {
+        HIT_MODE_TRAY => false,
+        HIT_MODE_MODAL => lx >= 0.0 && lx <= win_w && ly >= 0.0 && ly <= win_h,
+        HIT_MODE_ORB => in_orb,
+        HIT_MODE_RING => {
+            in_orb
+                || (lx >= ocx - 335.0
+                    && lx <= ocx + 56.0
+                    && ly >= ocy - 245.0
+                    && ly <= ocy + 56.0)
+        }
+        HIT_MODE_HISTORY => {
+            in_orb
+                || (lx >= 165.0
+                    && lx <= win_w - 80.0
+                    && ly >= 105.0
+                    && ly <= win_h - 74.0)
+        }
+        _ => {
+            // HIT_MODE_EXPANDED: Main Card [10..win_w-86, 10..win_h-74] union Orb circle
+            in_orb
+                || (lx >= 10.0
+                    && lx <= win_w - 86.0
+                    && ly >= 10.0
+                    && ly <= win_h - 74.0)
+        }
+    }
+}
+
+fn spawn_orb_cursor_supervisor(app: AppHandle) {
+    // spawn_orb_cursor_supervisor() drives 30Hz native click-through hit-testing, unfocused hover, and cursor eye-tracking
+    // Called from: Tauri Builder .setup() closure in backend/src-tauri/src/lib.rs
+    // Connects to: WebviewWindow::set_ignore_cursor_events() and OrbCompanion.tsx ('orb-hover' & 'orb-look')
+    tauri::async_runtime::spawn(async move {
+        let mut ignoring_cursor: Option<bool> = None;
+        let mut hover_active = false;
+        let mut last_look: (f64, f64) = (0.0, 0.0);
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(34)).await;
+            let Some(state) = app.try_state::<AppState>() else {
+                break;
+            };
+            if state.app_cancel.is_cancelled() {
+                break;
+            }
+            let mode = state.hit_mode.load(Ordering::SeqCst);
+            if mode == HIT_MODE_TRAY {
+                continue;
+            }
+
+            let Some(win) = app.get_webview_window("main") else {
+                continue;
+            };
+            if !win.is_visible().unwrap_or(false) {
+                continue;
+            }
+
+            let (Ok(cursor), Ok(pos), Ok(size)) = (
+                win.cursor_position(),
+                win.outer_position(),
+                win.outer_size(),
+            ) else {
+                continue;
+            };
+
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let win_w = size.width as f64 / scale;
+            let win_h = size.height as f64 / scale;
+            let lx = (cursor.x - pos.x as f64) / scale;
+            let ly = (cursor.y - pos.y as f64) / scale;
+
+            let ocx = win_w - 58.0;
+            let ocy = win_h - 58.0;
+            let dx = lx - ocx;
+            let dy = ly - ocy;
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            // 1. Toggle native OS click-through so empty transparent areas pass clicks directly to underlying apps
+            let inside_active = is_cursor_inside_active_region(mode, lx, ly, win_w, win_h);
+            let should_ignore = !inside_active;
+            if ignoring_cursor != Some(should_ignore) {
+                if win.set_ignore_cursor_events(should_ignore).is_ok() {
+                    ignoring_cursor = Some(should_ignore);
+                }
+            }
+
+            // 2. Smooth eye-tracking toward cursor (focused or unfocused)
+            if dist <= 340.0 {
+                let d_norm = dist.max(1.0);
+                let mag = (dist / 28.0).min(6.5);
+                let fx = (dx / d_norm) * mag;
+                let fy = (dy / d_norm) * mag;
+                if (fx - last_look.0).abs() > 0.3 || (fy - last_look.1).abs() > 0.3 {
+                    last_look = (fx, fy);
+                    let _ = app.emit("orb-look", serde_json::json!({ "x": fx, "y": fy }));
+                }
+            }
+
+            // 3. Reliable hover enter/leave detection (works seamlessly even when another macOS app is focused)
+            let in_orb_trigger = dist <= 52.0;
+            let in_ring_keepalive = lx >= ocx - 335.0
+                && lx <= ocx + 56.0
+                && ly >= ocy - 245.0
+                && ly <= ocy + 56.0;
+            let next_hover = if hover_active {
+                if mode == HIT_MODE_RING {
+                    in_ring_keepalive
+                } else {
+                    in_orb_trigger
+                }
+            } else {
+                in_orb_trigger
+            };
+
+            if next_hover != hover_active {
+                hover_active = next_hover;
+                let _ = app.emit("orb-hover", next_hover);
+            }
+        }
+    });
 }
 
 fn execute_clean_quit(app: &AppHandle) {

@@ -15,17 +15,19 @@ use crate::fs_identity::file_identity_for_path;
 use crate::path_policy::{to_canonical_path_key, PathVerdict, SharedRuleCache};
 use blake3::Hasher;
 use chrono::Utc;
-use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
+use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_mini::{new_debouncer, DebouncedEvent, Debouncer};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 use storage::repo::index_repo::{
-    get_existing_file_state, handle_file_rename, list_watched_folders, set_folder_availability,
-    upsert_file_with_chunks, ChunkInput, FileUpsertInput,
+    delete_indexed_file, get_existing_file_state, handle_file_rename, list_watched_folders,
+    set_folder_availability, upsert_file_with_chunks, ChunkInput, FileUpsertInput,
 };
 use storage::StoragePools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -661,60 +663,223 @@ fn is_text_extractable_extension(ext: &str) -> bool {
         || matches!(ext, "pdf" | "docx" | "pptx" | "xlsx" | "xls" | "ods" | "html" | "htm")
 }
 
-pub fn spawn_debounced_watcher(
-    pools: StoragePools,
-    rules: SharedRuleCache,
-    embedder: Arc<LocalEmbedder>,
-    idx_state: Arc<IndexerState>,
-    cancel: CancellationToken,
-) {
-    // spawn_debounced_watcher() runs the 500ms debounced OS kernel FS watcher (FSEvents / ReadDirectoryChangesW)
-    // Called from: src-tauri/src/lib.rs during startup and src-tauri/src/commands/indexer.rs on folder add
-    // Connects to: index_single_file() in crates/lane-local/src/indexer.rs
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
+/// Extensions browsers and sync tools use for half-written files; they are indexed after the final rename.
+const TRANSIENT_FILE_EXTENSIONS: [&str; 7] =
+    ["crdownload", "download", "part", "partial", "tmp", "temp", "opdownload"];
 
-    tokio::spawn(async move {
-        let mut debouncer = match new_debouncer(Duration::from_millis(500), move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            if let Ok(events) = res {
-                let paths = events.into_iter().map(|e| e.path).collect();
-                let _ = tx.send(paths);
+fn is_transient_file(path: &Path) -> bool {
+    // is_transient_file() recognises in-progress downloads and editor lock files that must not be indexed yet
+    // Called from: FolderWatcher::handle_changed_path() in crates/lane-local/src/indexer.rs
+    // Connects to: TRANSIENT_FILE_EXTENSIONS
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.starts_with("~$") || name.starts_with(".#") {
+        return true;
+    }
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| TRANSIENT_FILE_EXTENSIONS.contains(&e.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_inside_skipped_directory(path: &Path, root: &Path) -> bool {
+    // is_inside_skipped_directory() applies the same exclusions as the crawler (node_modules, .git, build output) to watcher events
+    // Called from: FolderWatcher::handle_changed_path() in crates/lane-local/src/indexer.rs
+    // Connects to: should_skip_directory() in this file
+    path.ancestors()
+        .skip(1)
+        .take_while(|a| *a != root && a.starts_with(root))
+        .any(should_skip_directory)
+}
+
+/// Live filesystem watcher whose watched set always mirrors the `watched_folders` table.
+pub struct FolderWatcher {
+    debouncer: Mutex<Debouncer<RecommendedWatcher>>,
+    roots: Arc<RwLock<Vec<(String, PathBuf)>>>,
+}
+
+impl FolderWatcher {
+    pub fn start(
+        pools: StoragePools,
+        rules: SharedRuleCache,
+        embedder: Arc<LocalEmbedder>,
+        idx_state: Arc<IndexerState>,
+        cancel: CancellationToken,
+    ) -> Result<Arc<Self>, String> {
+        // FolderWatcher::start() creates the 500ms debounced OS watcher (FSEvents / ReadDirectoryChangesW) and its event loop
+        // Called from: setup_app_state_and_background_tasks() in src-tauri/src/lib.rs
+        // Connects to: FolderWatcher::sync() and index_single_file() in this file
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
+        let debouncer = new_debouncer(
+            Duration::from_millis(500),
+            move |res: Result<Vec<DebouncedEvent>, notify_debouncer_mini::notify::Error>| {
+                if let Ok(events) = res {
+                    let _ = tx.send(events.into_iter().map(|e| e.path).collect());
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        let watcher = Arc::new(Self {
+            debouncer: Mutex::new(debouncer),
+            roots: Arc::new(RwLock::new(Vec::new())),
+        });
+        watcher.sync(&pools);
+
+        let loop_watcher = watcher.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    maybe_paths = rx.recv() => {
+                        let Some(paths) = maybe_paths else { break };
+                        if idx_state.paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let unique: HashSet<PathBuf> = paths.into_iter().collect();
+                        for path in unique {
+                            loop_watcher
+                                .handle_changed_path(&pools, &rules, &embedder, &idx_state, &path)
+                                .await;
+                        }
+                    }
+                }
             }
-        }) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
+        });
+        Ok(watcher)
+    }
 
-        let folders = list_watched_folders(&pools).unwrap_or_default();
-        let mut folder_map = Vec::new();
-        for wf in folders.into_iter().filter(|f| f.enabled) {
-            let p = PathBuf::from(&wf.path);
-            if p.exists() {
-                let mode = if wf.recursive {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                };
-                let _ = debouncer.watcher().watch(&p, mode);
-                folder_map.push((wf.id, p));
+    pub fn sync(&self, pools: &StoragePools) {
+        // FolderWatcher::sync() reconciles OS watches with the watched_folders table using canonicalized paths
+        // Called from: FolderWatcher::start(), manage_watched_folders(), and delete_all_data()
+        // Connects to: storage::repo::index_repo::list_watched_folders() and notify watch()/unwatch()
+        let wanted: Vec<(String, PathBuf, bool)> = list_watched_folders(pools)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.enabled)
+            .filter_map(|f| {
+                let raw = PathBuf::from(&f.path);
+                if !raw.exists() {
+                    return None;
+                }
+                let canon = dunce::canonicalize(&raw).unwrap_or(raw);
+                Some((f.id, canon, f.recursive))
+            })
+            .collect();
+
+        let mut debouncer = self.debouncer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots = self.roots.write().unwrap_or_else(|e| e.into_inner());
+
+        for (id, path) in roots.iter() {
+            if !wanted.iter().any(|(wid, wp, _)| wid == id && wp == path) {
+                let _ = debouncer.watcher().unwatch(path);
             }
         }
 
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                Some(changed_paths) = rx.recv() => {
-                    if idx_state.paused.load(Ordering::Relaxed) {
-                        continue;
+        let mut next = Vec::with_capacity(wanted.len());
+        for (id, path, recursive) in wanted {
+            let already = roots.iter().any(|(rid, rp)| *rid == id && *rp == path);
+            let mode = if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if already || debouncer.watcher().watch(&path, mode).is_ok() {
+                next.push((id, path));
+            }
+        }
+        *roots = next;
+    }
+
+    async fn handle_changed_path(
+        &self,
+        pools: &StoragePools,
+        rules: &SharedRuleCache,
+        embedder: &Arc<LocalEmbedder>,
+        idx_state: &Arc<IndexerState>,
+        path: &Path,
+    ) {
+        // handle_changed_path() indexes created/changed files, scans coalesced directory events (macOS browser downloads), and purges deleted files
+        // Called from: the FolderWatcher::start() event loop in this file
+        // Connects to: index_single_file() and storage::repo::index_repo::delete_indexed_file()
+        let lookup_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let owner = {
+            let roots = self.roots.read().unwrap_or_else(|e| e.into_inner());
+            roots
+                .iter()
+                .find(|(_, r)| lookup_path.starts_with(r) || path.starts_with(r))
+                .cloned()
+        };
+        let Some((folder_id, root)) = owner else {
+            return;
+        };
+        if is_transient_file(&lookup_path) || is_inside_skipped_directory(&lookup_path, &root) {
+            return;
+        }
+
+        if lookup_path.is_file() {
+            let _ = index_single_file(pools, rules, embedder, idx_state, &folder_id, &lookup_path).await;
+        } else if lookup_path.is_dir() {
+            if let Ok(entries) = fs::read_dir(&lookup_path) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if child.is_file() && !is_transient_file(&child) {
+                        let _ = index_single_file(pools, rules, embedder, idx_state, &folder_id, &child).await;
                     }
-                    for p in changed_paths {
-                        if let Some((fid, _)) = folder_map.iter().find(|(_, root)| p.starts_with(root)) {
-                            if p.is_file() {
-                                let _ = index_single_file(&pools, &rules, &embedder, &idx_state, fid, &p).await;
+                }
+            }
+        } else if !path.exists() {
+            let key = to_canonical_path_key(&path.to_string_lossy());
+            let _ = delete_indexed_file(pools, &key);
+        }
+    }
+}
+
+pub async fn sync_recent_top_level_changes(
+    pools: &StoragePools,
+    rules: &SharedRuleCache,
+    embedder: &Arc<LocalEmbedder>,
+    idx_state: &Arc<IndexerState>,
+) {
+    // sync_recent_top_level_changes() catches files dropped into watched folders (like ~/Downloads) inside the 500ms FSEvents debounce window
+    // Called from: search_files() in src-tauri/src/commands/indexer.rs and run_lane_l_retrieval_and_tools() in engine.rs
+    // Connects to: index_single_file() in crates/lane-local/src/indexer.rs
+    if idx_state.paused.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(folders) = list_watched_folders(pools) else {
+        return;
+    };
+    let now = Utc::now().timestamp();
+    for wf in folders.into_iter().filter(|f| f.enabled) {
+        let root = PathBuf::from(&wf.path);
+        let Ok(dir_meta) = fs::metadata(&root) else {
+            continue;
+        };
+        let dir_mtime = dir_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now - dir_mtime <= 30 {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if child.is_file() && !is_transient_file(&child) {
+                        if let Ok(cmeta) = entry.metadata() {
+                            let cmtime = cmeta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            if now - cmtime <= 60 {
+                                let _ = index_single_file(pools, rules, embedder, idx_state, &wf.id, &child).await;
                             }
                         }
                     }
                 }
             }
         }
-    });
+    }
 }

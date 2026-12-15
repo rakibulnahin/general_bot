@@ -74,6 +74,7 @@ pub fn delete_all_data(state: State<'_, AppState>) -> Result<(), AppError> {
             .execute_batch("DELETE FROM watched_folders;")
             .map_err(storage::StorageError::from)?;
     }
+    state.sync_folder_watcher();
     state.find_mode_sources.clear();
     state.pools.checkpoint_all();
     Ok(())

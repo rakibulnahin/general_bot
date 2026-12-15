@@ -147,6 +147,15 @@ pub fn list_watched_folders(pools: &StoragePools) -> Result<Vec<WatchedFolderRow
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+pub fn delete_indexed_file(pools: &StoragePools, path_key: &str) -> Result<(), StorageError> {
+    // delete_indexed_file() removes one deleted file from the index (chunks, FTS5 and vectors cascade) without touching chat history
+    // Called from: FolderWatcher event loop in crates/lane-local/src/indexer.rs when a watched file disappears
+    // Connects to: index.db table `indexed_files` (cascades to file_chunks, file_chunks_fts, file_chunk_vectors)
+    let conn = pools.index.get()?;
+    conn.execute("DELETE FROM indexed_files WHERE path_key = ?1", params![path_key])?;
+    Ok(())
+}
+
 pub fn set_folder_availability(pools: &StoragePools, folder_id: &str, online: bool) -> Result<(), StorageError> {
     // set_folder_availability() marks removable volumes online/offline without purging indexed data (§6.5-F)
     // Called from: crates/lane-local/src/indexer/volumes.rs
