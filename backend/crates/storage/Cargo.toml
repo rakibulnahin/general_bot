@@ -1,0 +1,31 @@
+# ============================================================================
+# FILE SUMMARY: Cargo manifest for crates/storage managing app.db and index.db,
+# LocalText definition, migrations, backups, repositories, and retroactive scrub.
+# CONNECTIONS:
+#   - Depends on: crates/privacy-types, rusqlite (bundled + fts5 + backup),
+#     and optional chacha20poly1305 / sqlcipher.
+#   - Used by: crates/lane-local and src-tauri (NEVER by crates/lane-web or egress).
+# ============================================================================
+
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+privacy-types.workspace = true
+rusqlite = { version = "0.32", features = ["bundled", "functions", "backup"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
+chacha20poly1305 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+
+[features]
+default = []
+sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]

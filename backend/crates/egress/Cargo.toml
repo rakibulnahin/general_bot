@@ -1,0 +1,29 @@
+# ============================================================================
+# FILE SUMMARY: Cargo manifest for crates/egress — the ONLY crate in the entire
+# workspace permitted to depend on reqwest (enforced by backend/deny.toml).
+# CONNECTIONS:
+#   - Depends on: crates/privacy-types (accepts ONLY PublicText / WebQuery).
+#   - Used by: crates/lane-web and src-tauri.
+#   - Forbidden to depend on: crates/lane-local or crates/storage.
+# ============================================================================
+
+[package]
+name = "egress"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+privacy-types.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+eventsource-stream = "0.2"
+url = "2"
+ipnet = "2"
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

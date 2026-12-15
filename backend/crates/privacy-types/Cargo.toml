@@ -1,0 +1,20 @@
+# ============================================================================
+# FILE SUMMARY: Cargo manifest for crates/privacy-types (zero IO/DB/Net crate).
+# CONNECTIONS:
+#   - Depended on by: crates/storage, crates/egress, crates/lane-local,
+#     crates/lane-web, and src-tauri.
+#   - Purpose: Defines compile-time lane newtypes, ToolManifest rules, and
+#     the EgressSink logging trait without pulling in DB or HTTP dependencies.
+# ============================================================================
+
+[package]
+name = "privacy-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true

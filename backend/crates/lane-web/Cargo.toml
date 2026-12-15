@@ -1,0 +1,30 @@
+# ============================================================================
+# FILE SUMMARY: Cargo manifest for crates/lane-web — the public/untrusted Web
+# research engine (search providers, fetch_page, Gemini WebSummarizer, Web MCP).
+# CONNECTIONS:
+#   - Depends on: crates/privacy-types and crates/egress.
+#   - Used by: src-tauri.
+#   - Forbidden dependencies: crates/lane-local, crates/storage, reqwest (must
+#     route all HTTP exclusively through crates/egress).
+# ============================================================================
+
+[package]
+name = "lane-web"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+privacy-types.workspace = true
+egress.workspace = true
+scraper = "0.20"
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jsonschema.workspace = true
+semver.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

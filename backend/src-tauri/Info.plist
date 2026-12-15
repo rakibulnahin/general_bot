@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>GeneralBot indexes folders you select on this Mac so you can search them offline; file contents never leave your device.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>GeneralBot indexes folders you select on this Mac so you can search them offline; file contents never leave your device.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>GeneralBot indexes folders you select on this Mac so you can search them offline; file contents never leave your device.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>GeneralBot indexes folders you explicitly add on external drives; nothing is uploaded.</string>
+</dict>
+</plist>

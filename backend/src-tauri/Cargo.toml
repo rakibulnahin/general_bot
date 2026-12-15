@@ -1,0 +1,58 @@
+# ============================================================================
+# FILE SUMMARY: Cargo manifest for backend/src-tauri — the thin Tauri v2
+# desktop shell wiring windowing, OS Keychain, turn routing, and IPC commands.
+# CONNECTIONS:
+#   - Depends on: crates/{privacy-types, storage, egress, lane-local, lane-web}.
+#   - Forbidden dependency: reqwest (all HTTP lives in crates/egress).
+# ============================================================================
+
+[package]
+name = "general-bot"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "general_bot_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+privacy-types.workspace = true
+storage.workspace = true
+egress.workspace = true
+lane-local.workspace = true
+lane-web.workspace = true
+
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-process = "2"
+tauri-plugin-shell = "2"
+
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+dotenvy = "0.15"
+dunce = "1"
+semver.workspace = true
+sysinfo = "0.33"
+
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+dashmap.workspace = true
+arc-swap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+blake3.workspace = true

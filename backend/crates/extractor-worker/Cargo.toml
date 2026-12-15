@@ -1,0 +1,33 @@
+# ============================================================================
+# FILE SUMMARY: Cargo manifest for crates/extractor-worker — standalone child
+# binary parsing untrusted PDFs, Office archives, spreadsheets, HTML, and code
+# out-of-process with zero network or database access (§6.5-C).
+# CONNECTIONS:
+#   - Spawned by: crates/lane-local/src/indexer/extract_client.rs over stdin/stdout JSON.
+#   - Forbidden dependencies: reqwest, hyper, storage, tauri.
+# ============================================================================
+
+[package]
+name = "extractor-worker"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "extractor-worker"
+path = "src/main.rs"
+
+[dependencies]
+lopdf = "0.34"
+zip = "2"
+quick-xml = "0.37"
+calamine = "0.31"
+scraper = "0.20"
+encoding_rs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects"] }

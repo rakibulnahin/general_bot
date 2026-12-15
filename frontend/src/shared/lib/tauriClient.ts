@@ -1,0 +1,423 @@
+// ============================================================================
+// FILE SUMMARY: Typed Tauri v2 IPC client wrapping `invoke()` and `Channel()`
+// for every command in `backend/src-tauri/src/commands/**` (§7.2).
+// CONNECTIONS:
+//   - Imported by: all stores and components in frontend/src/features/**.
+//   - Connects over Tauri IPC to: backend/src-tauri/src/lib.rs invoke_handler.
+// ============================================================================
+
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import type {
+  AppInfoDto,
+  AuditEvent,
+  ChatDetail,
+  ChatMemoriesDto,
+  ChatStreamEvent,
+  ChatSummary,
+  EgressEntry,
+  IndexProgressSnapshot,
+  McpServerRow,
+  ModelCatalogEntry,
+  ModelStatusDto,
+  OnboardingStateDto,
+  PathRule,
+  PrivacyMode,
+  PrivacyStatusDto,
+  ProviderStatusDto,
+  SearchScope,
+  SourceCard,
+  WatchedFolderStatus,
+  WebSummarizerMode,
+  WindowMode,
+} from "../types/ipc";
+
+export const EXPECTED_IPC_API_VERSION = 2;
+
+export async function fetchAppInfo(): Promise<AppInfoDto> {
+  // fetchAppInfo() verifies backend IPC apiVersion and fetches recovery banners
+  // Called from: frontend/src/app/App.tsx
+  // Connects to: backend/src-tauri/src/commands/chat.rs (get_app_info)
+  return invoke<AppInfoDto>("get_app_info");
+}
+
+export async function pickDirectoryDialog(): Promise<string | null> {
+  // pickDirectoryDialog() opens the native macOS Finder / Windows Explorer folder picker
+  // Called from: frontend/src/features/{settings/SettingsModal,guardrails/GuardrailsManager,onboarding/OnboardingWizard}.tsx
+  // Connects to: @tauri-apps/plugin-dialog (allowed in capabilities/default.json)
+  const selected = await openDialog({ directory: true, multiple: false });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickFileDialog(): Promise<string | null> {
+  // pickFileDialog() opens the native OS single-file picker for file-level guardrail rules or backups
+  // Called from: frontend/src/features/{guardrails/GuardrailsManager,settings/SettingsModal}.tsx
+  // Connects to: @tauri-apps/plugin-dialog
+  const selected = await openDialog({ directory: false, multiple: false });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function streamChatTurn(
+  chatId: string,
+  prompt: string,
+  scope: SearchScope,
+  onEvent: (ev: ChatStreamEvent) => void
+): Promise<void> {
+  // streamChatTurn() opens a Tauri v2 streaming Channel and invokes send_message on the Rust orchestrator
+  // Called from: frontend/src/features/chat/useChatStore.ts
+  // Connects to: backend/src-tauri/src/commands/chat.rs (send_message)
+  const channel = new Channel<ChatStreamEvent>();
+  channel.onmessage = onEvent;
+  await invoke<void>("send_message", { chatId, prompt, scope, onEvent: channel });
+}
+
+export async function cancelActiveTurn(chatId: string): Promise<void> {
+  // cancelActiveTurn() cancels an in-flight streaming generation for chatId
+  // Called from: frontend/src/features/chat/Composer.tsx
+  // Connects to: backend/src-tauri/src/commands/chat.rs (cancel_turn)
+  await invoke<void>("cancel_turn", { chatId });
+}
+
+export async function listChats(searchQuery?: string): Promise<ChatSummary[]> {
+  // listChats() loads pinned and recent chats from app.db
+  // Called from: frontend/src/features/chat/{useChatStore,ChatSidebar}.tsx
+  // Connects to: backend/src-tauri/src/commands/chat.rs (list_chats)
+  return invoke<ChatSummary[]>("list_chats", { searchQuery: searchQuery ?? null });
+}
+
+export async function createChat(
+  localModel?: string,
+  webSummarizer?: WebSummarizerMode
+): Promise<ChatDetail> {
+  // createChat() creates a fresh persisted chat session in app.db
+  // Called from: frontend/src/features/chat/useChatStore.ts
+  // Connects to: backend/src-tauri/src/commands/chat.rs (create_chat)
+  return invoke<ChatDetail>("create_chat", {
+    localModel: localModel ?? null,
+    webSummarizer: webSummarizer ?? null,
+  });
+}
+
+export async function getChat(chatId: string): Promise<ChatDetail> {
+  // getChat() fetches full messages and verified citation cards for chatId
+  // Called from: frontend/src/features/chat/useChatStore.ts
+  // Connects to: backend/src-tauri/src/commands/chat.rs (get_chat)
+  return invoke<ChatDetail>("get_chat", { chatId });
+}
+
+export async function togglePinChat(chatId: string, pinned: boolean): Promise<void> {
+  // togglePinChat() stars/unstars a chat so it stays pinned across reboots
+  // Called from: frontend/src/features/chat/ChatSidebar.tsx
+  // Connects to: backend/src-tauri/src/commands/chat.rs (toggle_pin_chat)
+  await invoke<void>("toggle_pin_chat", { chatId, pinned });
+}
+
+export async function deleteChat(chatId: string): Promise<void> {
+  // deleteChat() cascades deletion across messages, memories, rules, and audit logs
+  // Called from: frontend/src/features/chat/ChatSidebar.tsx
+  // Connects to: backend/src-tauri/src/commands/chat.rs (delete_chat)
+  await invoke<void>("delete_chat", { chatId });
+}
+
+export async function searchFilesFindMode(
+  query: string,
+  folderHint?: string,
+  ext?: string
+): Promise<SourceCard[]> {
+  // searchFilesFindMode() runs instant No-LLM hybrid local file search (§1.1 Job 1)
+  // Called from: frontend/src/features/search-citations/FindModePanel.tsx
+  // Connects to: backend/src-tauri/src/commands/indexer.rs (search_files)
+  return invoke<SourceCard[]>("search_files", {
+    query,
+    folderHint: folderHint ?? null,
+    ext: ext ?? null,
+  });
+}
+
+export async function openOrRevealSource(
+  sourceId: string,
+  mode: "open" | "reveal"
+): Promise<void> {
+  // openOrRevealSource() passes ONLY an opaque sourceId to Rust's audited open_source handler (§6.3-B)
+  // Called from: frontend/src/features/search-citations/SourceCardList.tsx and MarkdownMessage.tsx
+  // Connects to: backend/src-tauri/src/commands/window.rs (open_source)
+  await invoke<void>("open_source", { sourceId, mode });
+}
+
+export async function resolvePermissionPrompt(
+  requestId: string,
+  decision: "approve" | "deny",
+  editedQuery?: string
+): Promise<void> {
+  // resolvePermissionPrompt() answers Protected Path, Query Preview, or MCP Trust modals
+  // Called from: frontend/src/features/{guardrails/PermissionModal,privacy/QueryPreviewModal}.tsx
+  // Connects to: backend/src-tauri/src/commands/permissions.rs (resolve_permission)
+  await invoke<void>("resolve_permission", {
+    requestId,
+    decision,
+    editedQuery: editedQuery ?? null,
+  });
+}
+
+export async function listPathRules(chatId?: string): Promise<PathRule[]> {
+  // listPathRules() fetches Global and active Per-Chat path guardrails
+  // Called from: frontend/src/features/guardrails/GuardrailsManager.tsx
+  // Connects to: backend/src-tauri/src/commands/permissions.rs (list_path_rules)
+  return invoke<PathRule[]>("list_path_rules", { chatId: chatId ?? null });
+}
+
+export async function upsertPathRule(
+  path: string,
+  scope: "global" | "chat",
+  policy: "deny" | "ask",
+  chatId?: string
+): Promise<PathRule> {
+  // upsertPathRule() saves a Global or Per-Chat path rule and triggers quarantine/scrub on global deny
+  // Called from: frontend/src/features/guardrails/GuardrailsManager.tsx
+  // Connects to: backend/src-tauri/src/commands/permissions.rs (upsert_path_rule)
+  return invoke<PathRule>("upsert_path_rule", {
+    path,
+    scope,
+    chatId: chatId ?? null,
+    policy,
+  });
+}
+
+export async function promotePathRule(ruleId: string): Promise<PathRule> {
+  // promotePathRule() upgrades a Per-Chat rule into a persistent Global guardrail
+  // Called from: frontend/src/features/guardrails/{GuardrailBanner,GuardrailsManager}.tsx
+  // Connects to: backend/src-tauri/src/commands/permissions.rs (promote_path_rule)
+  return invoke<PathRule>("promote_path_rule", { ruleId });
+}
+
+export async function removePathRule(
+  ruleId: string,
+  reindexIfWatched = false
+): Promise<void> {
+  // removePathRule() removes a path guardrail (and optionally triggers folder re-indexing)
+  // Called from: frontend/src/features/guardrails/{GuardrailBanner,GuardrailsManager}.tsx
+  // Connects to: backend/src-tauri/src/commands/permissions.rs (remove_path_rule)
+  await invoke<void>("remove_path_rule", { ruleId, reindexIfWatched });
+}
+
+export async function getChatMemories(chatId: string): Promise<ChatMemoriesDto> {
+  // getChatMemories() loads split public/local summaries and origin-tagged facts
+  // Called from: frontend/src/features/memory-audit/MemoryDrawer.tsx
+  // Connects to: backend/src-tauri/src/commands/memory_audit.rs (get_chat_memories)
+  return invoke<ChatMemoriesDto>("get_chat_memories", { chatId });
+}
+
+export async function deleteChatMemory(memoryId: string): Promise<void> {
+  // deleteChatMemory() deletes one remembered fact from app.db
+  // Called from: frontend/src/features/memory-audit/MemoryDrawer.tsx
+  // Connects to: backend/src-tauri/src/commands/memory_audit.rs (delete_chat_memory)
+  await invoke<void>("delete_chat_memory", { memoryId });
+}
+
+export async function getChatAuditLog(chatId: string): Promise<AuditEvent[]> {
+  // getChatAuditLog() fetches per-chat lane, tool, and guardrail audit events
+  // Called from: frontend/src/features/memory-audit/AuditLogDrawer.tsx
+  // Connects to: backend/src-tauri/src/commands/memory_audit.rs (get_chat_audit_log)
+  return invoke<AuditEvent[]>("get_chat_audit_log", { chatId });
+}
+
+export async function submitFeedback(
+  chatId: string,
+  messageId: string,
+  rating: 1 | -1,
+  reasonTag?: string
+): Promise<void> {
+  // submitFeedback() submits 👍/👎 rating and updates Bayesian source_scores
+  // Called from: frontend/src/features/chat/FeedbackBar.tsx
+  // Connects to: backend/src-tauri/src/commands/feedback.rs (submit_feedback)
+  await invoke<void>("submit_feedback", {
+    chatId,
+    messageId,
+    rating,
+    reasonTag: reasonTag ?? null,
+    comment: null,
+  });
+}
+
+export async function manageWatchedFolders(
+  action: "list" | "add" | "remove" | "reindex",
+  path?: string
+): Promise<WatchedFolderStatus[]> {
+  // manageWatchedFolders() adds, removes, lists, or re-indexes watched device folders
+  // Called from: frontend/src/features/{settings/SettingsModal,onboarding/OnboardingWizard}.tsx
+  // Connects to: backend/src-tauri/src/commands/indexer.rs (manage_watched_folders)
+  return invoke<WatchedFolderStatus[]>("manage_watched_folders", {
+    action,
+    path: path ?? null,
+  });
+}
+
+export async function setIndexingPaused(paused: boolean): Promise<IndexProgressSnapshot> {
+  // setIndexingPaused() pauses or resumes background indexing threads
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/indexer.rs (set_indexing_state)
+  return invoke<IndexProgressSnapshot>("set_indexing_state", { paused });
+}
+
+export async function getIndexStats(): Promise<IndexProgressSnapshot> {
+  // getIndexStats() fetches live chunk counts and indexing progress
+  // Called from: frontend/src/features/{settings/SettingsModal,window-shell/CollapsedPill}.tsx
+  // Connects to: backend/src-tauri/src/commands/indexer.rs (get_index_stats)
+  return invoke<IndexProgressSnapshot>("get_index_stats");
+}
+
+export async function setWindowModeIpc(mode: WindowMode): Promise<void> {
+  // setWindowModeIpc() switches Expanded <-> Collapsed Pill <-> Tray or triggers CleanQuit
+  // Called from: frontend/src/features/window-shell/{TitleBar,CollapsedPill,useAppStore}.ts
+  // Connects to: backend/src-tauri/src/commands/window.rs (set_window_mode)
+  await invoke<void>("set_window_mode", { mode });
+}
+
+export async function setSolidWindowChrome(solid: boolean): Promise<void> {
+  // setSolidWindowChrome() enables native opaque window decorations for accessibility (§8.2)
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/window.rs (set_solid_window_chrome)
+  await invoke<void>("set_solid_window_chrome", { solid });
+}
+
+export async function getPrivacyStatus(): Promise<PrivacyStatusDto> {
+  // getPrivacyStatus() loads live lane status, Keychain badges, FileVault/BitLocker status, and tool manifests
+  // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
+  // Connects to: backend/src-tauri/src/commands/privacy.rs (get_privacy_status)
+  return invoke<PrivacyStatusDto>("get_privacy_status");
+}
+
+export async function setPrivacyMode(mode: PrivacyMode): Promise<void> {
+  // setPrivacyMode() toggles Standard vs. Strict (preview every web query)
+  // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
+  // Connects to: backend/src-tauri/src/commands/privacy.rs (set_privacy_mode)
+  await invoke<void>("set_privacy_mode", { mode });
+}
+
+export async function getEgressLog(): Promise<EgressEntry[]> {
+  // getEgressLog() loads the user-visible network egress audit table
+  // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
+  // Connects to: backend/src-tauri/src/commands/privacy.rs (get_egress_log)
+  return invoke<EgressEntry[]>("get_egress_log");
+}
+
+export async function clearEgressLog(): Promise<void> {
+  // clearEgressLog() wipes recorded egress log entries
+  // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
+  // Connects to: backend/src-tauri/src/commands/privacy.rs (clear_egress_log)
+  await invoke<void>("clear_egress_log");
+}
+
+export async function exportEgressLog(): Promise<string> {
+  // exportEgressLog() exports egress_log JSON to disk and returns the saved path
+  // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
+  // Connects to: backend/src-tauri/src/commands/privacy.rs (export_egress_log)
+  return invoke<string>("export_egress_log", { destPath: null });
+}
+
+export async function getModelStatus(): Promise<ModelStatusDto> {
+  // getModelStatus() checks 127.0.0.1 LLM health, active model, RAM, and embedder residency
+  // Called from: frontend/src/features/{models/ModelManager,window-shell/TitleBar}.tsx
+  // Connects to: backend/src-tauri/src/commands/models.rs (get_model_status)
+  return invoke<ModelStatusDto>("get_model_status");
+}
+
+export async function listModelCatalog(): Promise<ModelCatalogEntry[]> {
+  // listModelCatalog() loads hardware-recommended local models and license metadata
+  // Called from: frontend/src/features/models/ModelManager.tsx
+  // Connects to: backend/src-tauri/src/commands/models.rs (list_model_catalog)
+  return invoke<ModelCatalogEntry[]>("list_model_catalog");
+}
+
+export async function selectLocalModel(modelId: string): Promise<ModelStatusDto> {
+  // selectLocalModel() switches the active local model (after remote-routed model check)
+  // Called from: frontend/src/features/models/ModelManager.tsx
+  // Connects to: backend/src-tauri/src/commands/models.rs (select_local_model)
+  return invoke<ModelStatusDto>("select_local_model", { modelId });
+}
+
+export async function setWebProvider(
+  provider: string,
+  keyOrUrl?: string
+): Promise<ProviderStatusDto> {
+  // setWebProvider() configures Brave / SearxNG / Tavily / Gemini Grounding / Wikipedia
+  // Called from: frontend/src/features/{settings/SettingsModal,onboarding/OnboardingWizard}.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (set_web_provider)
+  return invoke<ProviderStatusDto>("set_web_provider", {
+    provider,
+    keyOrUrl: keyOrUrl ?? null,
+  });
+}
+
+export async function setWebSummarizer(
+  mode: WebSummarizerMode,
+  geminiKeyInput?: string,
+  geminiModelId?: string
+): Promise<ProviderStatusDto> {
+  // setWebSummarizer() switches Web-lane summarization between Local LLM and Web-only Gemini
+  // Called from: frontend/src/features/{settings/SettingsModal,window-shell/TitleBar}.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (set_web_summarizer)
+  return invoke<ProviderStatusDto>("set_web_summarizer", {
+    mode,
+    geminiKeyInput: geminiKeyInput ?? null,
+    geminiModelId: geminiModelId ?? null,
+  });
+}
+
+export async function manageMcpServers(
+  action: "list" | "upsert" | "remove",
+  config?: {
+    id?: string;
+    name: string;
+    transport: "stdio" | "http";
+    commandOrUrl: string;
+    args: string[];
+    trustAcknowledged: boolean;
+    enabled: boolean;
+  },
+  removeId?: string
+): Promise<McpServerRow[]> {
+  // manageMcpServers() manages Web-lane MCP servers with mandatory trust check on stdio
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (manage_mcp_servers)
+  return invoke<McpServerRow[]>("manage_mcp_servers", {
+    action,
+    config: config ?? null,
+    removeId: removeId ?? null,
+  });
+}
+
+export async function getOnboardingState(): Promise<OnboardingStateDto> {
+  // getOnboardingState() checks first-run wizard state and suggested sensitive deny paths
+  // Called from: frontend/src/app/App.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (get_onboarding_state)
+  return invoke<OnboardingStateDto>("get_onboarding_state");
+}
+
+export async function completeOnboarding(defaultDenyPaths: string[]): Promise<void> {
+  // completeOnboarding() saves initial global deny rules and completes onboarding
+  // Called from: frontend/src/features/onboarding/OnboardingWizard.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (complete_onboarding)
+  await invoke<void>("complete_onboarding", { defaultDenyPaths });
+}
+
+export async function exportEncryptedBackup(): Promise<string> {
+  // exportEncryptedBackup() exports an AEAD-encrypted snapshot of app.db
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/backup.rs (export_backup)
+  return invoke<string>("export_backup", { destPath: null });
+}
+
+export async function deleteAllAppData(): Promise<void> {
+  // deleteAllAppData() wipes all stored chats, memories, egress logs, rules, and file indexes
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/backup.rs (delete_all_data)
+  await invoke<void>("delete_all_data");
+}
+
+export async function generateDiagnosticsBundle(): Promise<string> {
+  // generateDiagnosticsBundle() creates a local path-redacted, prompt-free diagnostic JSON file
+  // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
+  // Connects to: backend/src-tauri/src/commands/backup.rs (get_diagnostics_bundle)
+  return invoke<string>("get_diagnostics_bundle");
+}
