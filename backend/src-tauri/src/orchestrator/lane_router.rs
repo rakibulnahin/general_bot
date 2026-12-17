@@ -1,8 +1,9 @@
 // ============================================================================
-// FILE SUMMARY: Two-Lane Request Classifier & Safe Outbound `WebQuery` Builder
-// (§6.2.4, v2.1 Refinement #1) handling literal queries, clean PublicContext
-// rewrites, Strict-mode query previews, and local-tainted pronoun follow-up
-// drafts confirmed explicitly by the user in `QueryPreviewModal`.
+// FILE SUMMARY: Dynamic Two-Lane Request Classifier (`RouteDecision`) & Safe
+// Outbound `WebQuery` Builder (§6.2.4) routing live/web/general-knowledge
+// prompts to Web in Auto mode, device-specific prompts to Local, mixed prompts
+// to Hybrid, and marking ambiguous Auto queries so 0-hit device searches can
+// offer 1-click Web search.
 // CONNECTIONS:
 //   - Called by: src-tauri/src/orchestrator/engine.rs.
 //   - Uses: crates/privacy-types (`UserQuery`, `WebQuery`, `ApprovedPreviewToken`, `PublicContext`),
@@ -21,50 +22,192 @@ use storage::repo::settings_repo::get_setting_string;
 use storage::LocalText;
 use tauri::ipc::Channel;
 
-pub fn classify_turn_plan(prompt: &str, scope: &str) -> LanePlan {
-    // classify_turn_plan() maps UI scope ('device' | 'web' | 'auto') and prompt intent to Local, Web, or Hybrid
+#[derive(Debug, Clone)]
+pub struct RouteDecision {
+    pub plan: LanePlan,
+    pub reason: String,
+    pub is_ambiguous_auto: bool,
+    pub is_guardrail_command: bool,
+}
+
+const LOCAL_FILE_SIGNALS: &[&str] = &[
+    "my file",
+    "my files",
+    "my doc",
+    "my docs",
+    "my document",
+    "my folder",
+    "my folders",
+    "my contract",
+    "my notes",
+    "my resume",
+    "my cv",
+    "my photo",
+    "my image",
+    "my picture",
+    "on my device",
+    "on my mac",
+    "on my computer",
+    "on my laptop",
+    "on my pc",
+    "in my ",
+    "from my ",
+    "downloads",
+    "desktop",
+    "watched folder",
+    "where did i save",
+    "where is my",
+    "find me the ",
+    "locate file",
+    "~/ ",
+    "/users/",
+    "c:\\",
+    ".pdf",
+    ".md",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".txt",
+    ".csv",
+    ".avif",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".json",
+];
+
+const WEB_TOPIC_SIGNALS: &[&str] = &[
+    "web",
+    "online",
+    "internet",
+    "website",
+    "https://",
+    "http://",
+    "google",
+    "wikipedia",
+    "news",
+    "headline",
+    "headlines",
+    "today",
+    "todays",
+    "today's",
+    "tonight",
+    "yesterday",
+    "breaking",
+    "weather",
+    "forecast",
+    "temperature in",
+    "current price",
+    "stock price",
+    "exchange rate",
+    "bitcoin",
+    "score",
+    "standings",
+    "latest",
+    "release date",
+    "what is the capital",
+    "capital of",
+    "population of",
+    "president of",
+    "prime minister of",
+    "ceo of",
+    "who is ",
+    "who won ",
+    "when was ",
+    "when did ",
+    "how old is ",
+    "where is ",
+    "search the web",
+    "look up online",
+];
+
+pub fn classify_turn_plan(prompt: &str, scope: &str) -> RouteDecision {
+    // classify_turn_plan() dynamically maps scope ('device' | 'web' | 'auto') and prompt signals to a RouteDecision
     // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
-    // Connects to: LanePlan execution branches in engine.rs
+    // Connects to: LanePlan execution branches and ProvenanceDto.routing in engine.rs
     match scope {
-        "device" => return LanePlan::Local,
-        "web" => return LanePlan::Web,
+        "device" => {
+            return RouteDecision {
+                plan: LanePlan::Local,
+                reason: "My Files scope selected (100% offline)".to_string(),
+                is_ambiguous_auto: false,
+                is_guardrail_command: false,
+            };
+        }
+        "web" => {
+            return RouteDecision {
+                plan: LanePlan::Web,
+                reason: "Web scope selected (zero local data)".to_string(),
+                is_ambiguous_auto: false,
+                is_guardrail_command: false,
+            };
+        }
         _ => {}
     }
 
-    let lower = prompt.to_lowercase();
+    let lower = prompt.trim().to_lowercase();
     let mentions_guardrail = lower.contains("never enter")
         || lower.contains("never access")
         || lower.contains("block folder")
-        || lower.contains("stay out of");
+        || lower.contains("stay out of")
+        || lower.contains("restrict folder");
     if mentions_guardrail {
-        return LanePlan::Local;
+        return RouteDecision {
+            plan: LanePlan::Local,
+            reason: "Auto → Local (path guardrail command)".to_string(),
+            is_ambiguous_auto: false,
+            is_guardrail_command: true,
+        };
     }
 
-    let wants_local = lower.contains("my file")
-        || lower.contains("my doc")
-        || lower.contains("my folder")
-        || lower.contains("my contract")
-        || lower.contains("on my device")
-        || lower.contains("where did i")
-        || lower.contains("in my ")
-        || lower.contains(".pdf")
-        || lower.contains(".md")
-        || lower.contains(".docx")
-        || lower.contains(".xlsx");
+    let wants_local = LOCAL_FILE_SIGNALS.iter().any(|sig| lower.contains(sig));
+    let mut wants_web = WEB_TOPIC_SIGNALS.iter().any(|sig| lower.contains(sig));
 
-    let wants_web = lower.contains("web")
-        || lower.contains("online")
-        || lower.contains("internet")
-        || lower.contains("latest news")
-        || lower.contains("current price")
-        || lower.contains("search for")
-        || lower.contains("website");
+    // General factual questions ("what is ...", "how does ...", "why does ...") without local signals prefer Web
+    if !wants_local
+        && !wants_web
+        && (lower.starts_with("what is ")
+            || lower.starts_with("what are ")
+            || lower.starts_with("how does ")
+            || lower.starts_with("how to ")
+            || lower.starts_with("why is ")
+            || lower.starts_with("explain ")
+            || lower.starts_with("define "))
+    {
+        wants_web = true;
+    }
+
+    // Disambiguate "where is my ..." (local) vs "where is <city/country>" (web)
+    if wants_local && lower.starts_with("where is my") && !lower.contains("web") && !lower.contains("online") {
+        wants_web = false;
+    }
 
     match (wants_local, wants_web) {
-        (true, true) => LanePlan::Hybrid,
-        (false, true) => LanePlan::Web,
-        (true, false) => LanePlan::Local,
-        (false, false) => LanePlan::Local,
+        (true, true) => RouteDecision {
+            plan: LanePlan::Hybrid,
+            reason: "Auto → Hybrid (device files + live web)".to_string(),
+            is_ambiguous_auto: false,
+            is_guardrail_command: false,
+        },
+        (false, true) => RouteDecision {
+            plan: LanePlan::Web,
+            reason: "Auto → Web (live web / general knowledge topic)".to_string(),
+            is_ambiguous_auto: false,
+            is_guardrail_command: false,
+        },
+        (true, false) => RouteDecision {
+            plan: LanePlan::Local,
+            reason: "Auto → Local (device files & folders)".to_string(),
+            is_ambiguous_auto: false,
+            is_guardrail_command: false,
+        },
+        (false, false) => RouteDecision {
+            plan: LanePlan::Local,
+            reason: "Auto → Checked device files first".to_string(),
+            is_ambiguous_auto: true,
+            is_guardrail_command: false,
+        },
     }
 }
 
@@ -73,11 +216,19 @@ fn needs_pronoun_followup_resolution(prompt: &str) -> bool {
     // Called from: build_safe_web_query() in backend/src-tauri/src/orchestrator/lane_router.rs
     // Connects to: PublicContext rewrite or local-tainted QueryPreviewModal draft
     let padded = format!(" {} ", prompt.to_lowercase());
-    [" them ", " their ", " that company ", " that vendor ", " second result ", " it "]
-        .iter()
-        .any(|p| padded.contains(p))
+    [
+        " them ",
+        " their ",
+        " that company ",
+        " that vendor ",
+        " second result ",
+        " it ",
+    ]
+    .iter()
+    .any(|p| padded.contains(p))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn build_safe_web_query(
     state: &AppState,
     _chat_id: &str,

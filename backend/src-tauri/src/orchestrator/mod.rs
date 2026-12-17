@@ -1,10 +1,11 @@
 // ============================================================================
-// FILE SUMMARY: Orchestrator module root and shared streaming IPC event types
-// (`SourceCardDto`, `ChatStreamEvent`, `LanePlan`) matching §7.1 of architecture.md.
+// FILE SUMMARY: Orchestrator module root, per-response `ProvenanceDto` types,
+// and shared streaming IPC event types (`SourceCardDto`, `ChatStreamEvent`,
+// `LanePlan`) matching §7.1 of architecture.md.
 // CONNECTIONS:
 //   - Submodules: engine, lane_router, memory, verifier.
-//   - Serialized over Tauri `Channel<ChatStreamEvent>` to:
-//     frontend/src/features/chat/useChatStream.ts.
+//   - Serialized over Tauri `Channel<ChatStreamEvent>` and `get_chat` to:
+//     frontend/src/features/chat/{useChatStore.ts,ProvenanceBar.tsx,MessageList.tsx}.
 // ============================================================================
 
 pub mod engine;
@@ -50,6 +51,36 @@ pub struct SourceCardDto {
     pub stale: bool,
     pub offline: bool,
     pub open_allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnsweredByDto {
+    pub kind: String, // "local_model" | "cloud_model" | "none"
+    pub name: String,
+    pub model: String,
+    pub key_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebProvenanceDto {
+    pub provider: String,
+    pub hits: usize,
+    pub query: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenanceDto {
+    pub plan: LanePlan,
+    pub routing: String,
+    pub answered_by: AnsweredByDto,
+    pub web: Option<WebProvenanceDto>,
+    pub device_files: usize,
+    pub notes: Vec<String>,
+    pub offer_web: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +147,7 @@ pub enum ChatStreamEvent {
     TurnCompleted {
         message_id: String,
         total_latency_ms: u64,
+        provenance: Option<ProvenanceDto>,
     },
     #[serde(rename_all = "camelCase")]
     TurnError {

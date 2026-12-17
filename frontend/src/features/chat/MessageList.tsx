@@ -6,19 +6,36 @@
 // CONNECTIONS:
 //   - Rendered by: frontend/src/features/window-shell/OrbCompanion.tsx.
 //   - Reads: frontend/src/features/chat/useChatStore.ts and useAppStore.ts.
-//   - Renders: LaneBadge.tsx, MarkdownMessage.tsx, SourceCardList.tsx,
-//     FeedbackBar.tsx, and GuardrailBanner.tsx.
+//   - Renders: LaneBadge.tsx, MarkdownMessage.tsx, ProvenanceBar.tsx,
+//     SourceCardList.tsx, FeedbackBar.tsx, and GuardrailBanner.tsx.
 // ============================================================================
 
 import { FolderSearch, Globe, HardDrive, ShieldAlert, Sparkles } from "lucide-react";
 import { useEffect, useRef } from "react";
+import type { StoredMessage } from "../../shared/types/ipc";
 import { GuardrailBanner } from "../guardrails/GuardrailBanner";
 import { SourceCardList } from "../search-citations/SourceCardList";
 import { useAppStore } from "../window-shell/useAppStore";
 import { FeedbackBar } from "./FeedbackBar";
 import { LaneBadge } from "./LaneBadge";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ProvenanceBar } from "./ProvenanceBar";
 import { useChatStore } from "./useChatStore";
+
+function findPrecedingUserPrompt(
+  messages: StoredMessage[],
+  assistantIndex: number
+): string | null {
+  // findPrecedingUserPrompt() locates the user prompt immediately preceding assistantIndex
+  // Called from: MessageList() when rendering the interactive 'Search the web for this' button
+  // Connects to: useChatStore.sendUserPrompt(prevUserPrompt, "web")
+  for (let i = assistantIndex - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "user" && messages[i].content.trim()) {
+      return messages[i].content;
+    }
+  }
+  return null;
+}
 
 export function MessageList() {
   // MessageList() displays persisted turns, live streaming output, and interactive empty-state quick actions
@@ -35,6 +52,7 @@ export function MessageList() {
     activityLine,
     errorBanner,
     recentGuardrailNotice,
+    sendUserPrompt,
   } = useChatStore();
 
   const { setDrawer, setScope, setComposerPrefill, localRuntimeOnline } =
@@ -48,7 +66,7 @@ export function MessageList() {
 
   return (
     <main
-      className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3"
+      className="flex-1 select-text overflow-y-auto px-3.5 py-3 space-y-3"
       aria-live="polite"
       aria-label="Conversation messages"
     >
@@ -161,45 +179,66 @@ export function MessageList() {
         </div>
       )}
 
-      {messages.map((msg) => (
-        <article
-          key={msg.id}
-          className={
-            msg.role === "user"
-              ? "orb-msg-enter ml-10 rounded-2xl rounded-br-md bg-indigo-500/90 px-3.5 py-2.5 text-white shadow-sm"
-              : "orb-msg-enter mr-2 rounded-2xl rounded-bl-md border border-indigo-300/15 bg-white/[0.05] p-3 text-slate-100 shadow-sm"
-          }
-        >
-          {msg.role === "assistant" && (
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300/90">
-                GeneralBot
-              </span>
-              <LaneBadge lane={msg.lane} />
-            </div>
-          )}
+      {messages.map((msg, idx) => {
+        const prevUserPrompt =
+          msg.role === "assistant" && msg.provenance?.offerWeb && !isStreaming
+            ? findPrecedingUserPrompt(messages, idx)
+            : null;
 
-          {msg.role === "user" ? (
-            <p className="text-xs leading-relaxed whitespace-pre-wrap">{msg.content}</p>
-          ) : (
-            <>
-              <MarkdownMessage
-                content={msg.content}
-                verifiedSources={msg.sources}
-              />
-              {msg.status === "interrupted" && (
-                <p className="mt-1.5 text-[10px] text-amber-300">
-                  ⚠ Generation was interrupted by app shutdown or power loss.
-                </p>
-              )}
-              <SourceCardList sources={msg.sources} />
-              {activeChatId && (
-                <FeedbackBar chatId={activeChatId} messageId={msg.id} />
-              )}
-            </>
-          )}
-        </article>
-      ))}
+        return (
+          <article
+            key={msg.id}
+            className={
+              msg.role === "user"
+                ? "orb-msg-enter ml-10 rounded-2xl rounded-br-md bg-indigo-500/90 px-3.5 py-2.5 text-white shadow-sm"
+                : "orb-msg-enter mr-2 rounded-2xl rounded-bl-md border border-indigo-300/15 bg-white/[0.05] p-3 text-slate-100 shadow-sm"
+            }
+          >
+            {msg.role === "assistant" && (
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300/90">
+                  GeneralBot
+                </span>
+                <LaneBadge lane={msg.lane} />
+              </div>
+            )}
+
+            {msg.role === "user" ? (
+              <p className="text-xs leading-relaxed whitespace-pre-wrap">{msg.content}</p>
+            ) : (
+              <>
+                <MarkdownMessage
+                  content={msg.content}
+                  verifiedSources={msg.sources}
+                />
+                {msg.status === "interrupted" && (
+                  <p className="mt-1.5 text-[10px] text-amber-300">
+                    ⚠ Generation was interrupted by app shutdown or power loss.
+                  </p>
+                )}
+
+                {prevUserPrompt && (
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => void sendUserPrompt(prevUserPrompt, "web")}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/50 bg-sky-500/20 px-3 py-1 text-[11px] font-medium text-sky-200 shadow-sm transition hover:border-sky-300 hover:bg-sky-500/35 hover:text-white"
+                    >
+                      <span>🌐 Yes — Search the web for this</span>
+                    </button>
+                  </div>
+                )}
+
+                <ProvenanceBar provenance={msg.provenance} />
+                <SourceCardList sources={msg.sources} />
+                {activeChatId && (
+                  <FeedbackBar chatId={activeChatId} messageId={msg.id} />
+                )}
+              </>
+            )}
+          </article>
+        );
+      })}
 
       {isStreaming && (
         <article className="mr-2 rounded-2xl rounded-bl-md border border-indigo-400/40 bg-indigo-950/40 p-3">

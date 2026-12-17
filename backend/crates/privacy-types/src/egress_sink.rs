@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 pub enum EgressPurpose {
     WebSearch,
     PageFetch,
-    GeminiSummarize,
-    GeminiGrounding,
+    CloudLlm,
     McpHttp,
     ModelDownload,
     UpdateCheck,
@@ -26,12 +25,11 @@ impl EgressPurpose {
     pub fn as_db_str(&self) -> &'static str {
         // EgressPurpose::as_db_str() maps enum variants to app.db egress_log.purpose CHECK values
         // Called from: crates/storage/src/repo/egress_repo.rs and crates/egress/src/lib.rs
-        // Connects to: crates/storage/src/migrations/app/001_init.sql (egress_log table)
+        // Connects to: crates/storage/src/migrations/app/002_llm_providers.sql (egress_log table)
         match self {
             Self::WebSearch => "web_search",
             Self::PageFetch => "page_fetch",
-            Self::GeminiSummarize => "gemini_summarize",
-            Self::GeminiGrounding => "gemini_grounding",
+            Self::CloudLlm => "cloud_llm",
             Self::McpHttp => "mcp_http",
             Self::ModelDownload => "model_download",
             Self::UpdateCheck => "update_check",

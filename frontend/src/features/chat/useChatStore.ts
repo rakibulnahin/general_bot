@@ -2,7 +2,7 @@
 // FILE SUMMARY: Zustand store driving chat sessions, streaming Two-Lane turn
 // events, pending permission/query-preview modals, and inline guardrail banners.
 // CONNECTIONS:
-//   - Used by: ChatSidebar.tsx, MessageList.tsx, Composer.tsx, CollapsedPill.tsx,
+//   - Used by: OrbCompanion.tsx, MessageList.tsx, Composer.tsx,
 //     PermissionModal.tsx, QueryPreviewModal.tsx, and GuardrailBanner.tsx.
 //   - Calls: createChat, getChat, listChats, streamChatTurn in tauriClient.ts.
 // ============================================================================
@@ -102,7 +102,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   selectChat: async (chatId: string) => {
     // selectChat() loads persisted messages, verified citations, and sticky laneTaint for chatId
-    // Called from: ChatSidebar.tsx and initializeChats()
+    // Called from: OrbCompanion.tsx and initializeChats()
     // Connects to: getChat(chatId) -> backend/src-tauri/src/commands/chat.rs
     const detail = await getChat(chatId);
     set({
@@ -116,7 +116,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   startNewChat: async () => {
     // startNewChat() creates a new untainted chat session and activates it
-    // Called from: ChatSidebar.tsx and sendUserPrompt()
+    // Called from: OrbCompanion.tsx and sendUserPrompt()
     // Connects to: createChat() -> backend/src-tauri/src/commands/chat.rs
     const detail = await createChat();
     const updatedList = await listChats();
@@ -132,7 +132,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   refreshChatList: async (searchQuery?: string) => {
     // refreshChatList() reloads pinned/recent chats (with optional FTS5 chat history filter)
-    // Called from: ChatSidebar.tsx
+    // Called from: OrbCompanion.tsx
     // Connects to: listChats() -> backend/src-tauri/src/commands/chat.rs
     const list = await listChats(searchQuery);
     set({ chats: list });
@@ -140,7 +140,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   sendUserPrompt: async (prompt: string, scope: SearchScope) => {
     // sendUserPrompt() streams a Two-Lane turn over a Tauri Channel and reloads persisted state on finish
-    // Called from: Composer.tsx and CollapsedPill.tsx
+    // Called from: Composer.tsx and MessageList.tsx ('Search the web for this' button)
     // Connects to: streamChatTurn() -> backend/src-tauri/src/commands/chat.rs (send_message)
     let chatId = get().activeChatId;
     if (!chatId) {
@@ -160,6 +160,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       tokenCount: 0,
       createdAt: Math.floor(Date.now() / 1000),
       sources: [],
+      provenance: null,
     };
 
     set((s) => ({

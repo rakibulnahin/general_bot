@@ -5,12 +5,12 @@
 // CONNECTIONS:
 //   - Used by: frontend/src/app/App.tsx, OrbCompanion.tsx, MessageList.tsx,
 //     Composer.tsx, and feature drawers.
-//   - Calls: setWindowModeIpc and getModelStatus in frontend/src/shared/lib/tauriClient.ts.
+//   - Calls: setWindowModeIpc, getModelStatus and listLlmProviders in frontend/src/shared/lib/tauriClient.ts.
 // ============================================================================
 
 import { create } from "zustand";
-import { getModelStatus, setWindowModeIpc } from "../../shared/lib/tauriClient";
-import type { SearchScope, WebSummarizerMode, WindowMode } from "../../shared/types/ipc";
+import { getModelStatus, listLlmProviders, setWindowModeIpc } from "../../shared/lib/tauriClient";
+import type { SearchScope, WindowMode } from "../../shared/types/ipc";
 
 export type ActiveDrawer =
   | "none"
@@ -32,14 +32,14 @@ interface AppStoreState {
   composerPrefill: string;
   activeLocalModel: string;
   localRuntimeOnline: boolean;
-  webSummarizer: WebSummarizerMode;
+  activeSummarizerLabel: string;
   setDrawer: (drawer: ActiveDrawer) => void;
   setScope: (scope: SearchScope) => void;
   setComposerPrefill: (prefill: string) => void;
-  setWebSummarizerLocalState: (mode: WebSummarizerMode) => void;
   syncWindowMode: (mode: OrbVisualMode) => Promise<void>;
   quitApplication: () => Promise<void>;
   refreshModelHealth: () => Promise<void>;
+  refreshSummarizerLabel: () => Promise<void>;
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -49,7 +49,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   composerPrefill: "",
   activeLocalModel: "qwen2.5:7b",
   localRuntimeOnline: false,
-  webSummarizer: "local",
+  activeSummarizerLabel: "Local",
 
   setDrawer: (drawer: ActiveDrawer) => {
     // setDrawer() opens or toggles a tool panel (Find, Privacy, Guardrails, Models, Memory, Audit, Settings)
@@ -72,13 +72,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     // Called from: frontend/src/features/chat/MessageList.tsx and Composer.tsx
     // Connects to: Composer.tsx textarea state
     set({ composerPrefill: prefill });
-  },
-
-  setWebSummarizerLocalState: (mode: WebSummarizerMode) => {
-    // setWebSummarizerLocalState() syncs the Web summarizer badge ('local' | 'gemini')
-    // Called from: SettingsModal.tsx and App.tsx initialization
-    // Connects to: OrbCompanion.tsx chat header indicator
-    set({ webSummarizer: mode });
   },
 
   syncWindowMode: async (mode: OrbVisualMode) => {
@@ -111,6 +104,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
     } catch {
       set({ localRuntimeOnline: false });
+    }
+  },
+
+  refreshSummarizerLabel: async () => {
+    // refreshSummarizerLabel() recomputes the Web-answer model badge ('Local' or '<name> (<modelId>)')
+    // Called from: frontend/src/app/App.tsx and CloudModelsPanel.tsx after provider changes
+    // Connects to: listLlmProviders() -> backend/src-tauri/src/commands/settings.rs
+    try {
+      const active = (await listLlmProviders()).find((p) => p.isActive && p.enabled);
+      set({
+        activeSummarizerLabel: active ? `${active.name} (${active.modelId})` : "Local",
+      });
+    } catch {
+      set({ activeSummarizerLabel: "Local" });
     }
   },
 }));

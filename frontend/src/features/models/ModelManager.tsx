@@ -1,9 +1,11 @@
 // ============================================================================
-// FILE SUMMARY: Local Model Manager Panel (§6.7-B, §8.3) showing detected
-// system RAM, active `127.0.0.1` Ollama / `llama-server` health, bundled
-// embedder residency, and hardware-recommended models with license badges.
+// FILE SUMMARY: AI Models & Runtime Manager (`ModelManager.tsx`, the `AI` tab)
+// combining Multi-Provider Web-Lane Cloud AI Models & Keychain API Keys
+// (`CloudModelsPanel`) with Local `127.0.0.1` Ollama / `llama-server` health,
+// detected system RAM, bundled embedder residency, and local model catalog.
 // CONNECTIONS:
-//   - Rendered by: frontend/src/app/App.tsx when `activeDrawer === "models"`.
+//   - Rendered by: frontend/src/features/window-shell/OrbCompanion.tsx when `activeDrawer === "models"`.
+//   - Renders: CloudModelsPanel.tsx.
 //   - Calls: getModelStatus, listModelCatalog, selectLocalModel in tauriClient.ts
 //     and useAppStore.refreshModelHealth().
 // ============================================================================
@@ -17,6 +19,7 @@ import {
 } from "../../shared/lib/tauriClient";
 import type { ModelCatalogEntry, ModelStatusDto } from "../../shared/types/ipc";
 import { useAppStore } from "../window-shell/useAppStore";
+import { CloudModelsPanel } from "./CloudModelsPanel";
 
 export function ModelManager() {
   // ModelManager() lets users inspect hardware recommendations and select strictly local models
@@ -64,7 +67,7 @@ export function ModelManager() {
       <div className="flex items-center justify-between border-b border-slate-800 pb-2">
         <div className="flex items-center gap-1.5 text-slate-100">
           <Cpu className="h-4 w-4 text-emerald-400" />
-          <h2 className="text-sm font-semibold">Local Models & Embedder</h2>
+          <h2 className="text-sm font-semibold">AI Models &amp; API Keys</h2>
         </div>
         <button
           type="button"
@@ -74,6 +77,12 @@ export function ModelManager() {
         >
           <X className="h-4 w-4" />
         </button>
+      </div>
+
+      <CloudModelsPanel />
+
+      <div className="pt-1 text-xs font-semibold text-emerald-300">
+        Local Offline Models &amp; Embedder (127.0.0.1)
       </div>
 
       {status && (

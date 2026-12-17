@@ -1,12 +1,12 @@
 // ============================================================================
-// FILE SUMMARY: Secret Key Store (§6.3-F, §6.7-F) reading/writing API keys in
-// macOS Keychain / Windows Credential Manager, with an automatic debug-only
-// (`#[cfg(debug_assertions)]`) `.env` fallback (`GEMINI_KEY`, etc.) that is
-// compiled out of release builds. Keys are wrapped in `Zeroizing<String>` and
-// NEVER cross IPC.
+// FILE SUMMARY: Secret Key Store (§6.3-F, §6.7-F) reading, writing, deleting,
+// and middle-masking API keys in macOS Keychain / Windows Credential Manager,
+// with a debug-only (`#[cfg(debug_assertions)]`) `.env` fallback that is
+// compiled out of release builds. Raw keys are wrapped in `Zeroizing<String>`
+// and NEVER cross IPC — only middle-masked previews (`AIza••••••••x9Qa`) do.
 // CONNECTIONS:
 //   - Called by: src-tauri/src/orchestrator/engine.rs and
-//     src-tauri/src/commands/{settings,privacy}.rs.
+//     src-tauri/src/commands/{models,settings,privacy,backup}.rs.
 //   - Connects to: OS Keychain (`com.generalbot.desktop`) and dev `.env`.
 // ============================================================================
 
@@ -20,11 +20,35 @@ const KEYRING_SERVICE: &str = "com.generalbot.desktop";
 pub struct KeyStatusDto {
     pub has_key: bool,
     pub source: String, // "keychain" | "dev_env" | "none"
+    pub masked: Option<String>,
+}
+
+pub fn mask_secret_middle(raw: &str) -> String {
+    // mask_secret_middle() hides the middle portion of an API key so users can identify keys safely in the UI
+    // Called from: get_key_status() in key_store.rs and build_provider_dtos() in commands/models.rs
+    // Connects to: KeyStatusDto.masked and LlmProviderDto.key_masked
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return String::new();
+    }
+    if n <= 4 {
+        return "••••".to_string();
+    }
+    if n <= 9 {
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[n - 2..].iter().collect();
+        return format!("{head}••••••{tail}");
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[n - 4..].iter().collect();
+    format!("{head}••••••••{tail}")
 }
 
 pub fn save_secret_to_keychain(key_name: &str, secret_value: &str) -> Result<(), String> {
     // save_secret_to_keychain() stores a provider API key inside macOS Keychain or Windows Credential Manager
-    // Called from: src-tauri/src/commands/settings.rs (set_web_provider / set_web_summarizer)
+    // Called from: src-tauri/src/commands/{models,settings,backup}.rs
     // Connects to: keyring::Entry(com.generalbot.desktop, key_name)
     let entry = keyring::Entry::new(KEYRING_SERVICE, key_name).map_err(|e| e.to_string())?;
     if secret_value.trim().is_empty() {
@@ -36,9 +60,18 @@ pub fn save_secret_to_keychain(key_name: &str, secret_value: &str) -> Result<(),
         .map_err(|e| format!("OS Keychain save failed: {e}"))
 }
 
+pub fn delete_secret_from_keychain(key_name: &str) {
+    // delete_secret_from_keychain() deletes a stored credential from OS Keychain when a user removes an API key
+    // Called from: src-tauri/src/commands/{models,settings}.rs
+    // Connects to: keyring::Entry::delete_credential()
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key_name) {
+        let _ = entry.delete_credential();
+    }
+}
+
 pub fn load_secret(key_name: &str) -> Option<(Zeroizing<String>, &'static str)> {
     // load_secret() resolves a secret from OS Keychain first, falling back to .env ONLY in debug_assertions builds
-    // Called from: get_key_status(), src-tauri/src/orchestrator/engine.rs, and commands/settings.rs
+    // Called from: get_key_status(), commands/{models,settings,backup}.rs, and orchestrator/engine.rs
     // Connects to: OS Keychain and (in dev builds only) dotenvy runtime loader
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key_name) {
         if let Ok(secret) = entry.get_password() {
@@ -73,17 +106,19 @@ fn load_dev_env_only(key_name: &str) -> Option<String> {
 }
 
 pub fn get_key_status(key_name: &str) -> KeyStatusDto {
-    // get_key_status() returns safe boolean + source metadata for the UI without exposing the secret value
-    // Called from: src-tauri/src/commands/{settings,privacy}.rs
+    // get_key_status() returns safe boolean, source, and middle-masked preview metadata without exposing full secrets
+    // Called from: src-tauri/src/commands/{models,settings,privacy}.rs
     // Connects to: KeyStatusDto in frontend/src/shared/types/ipc.ts
     match load_secret(key_name) {
-        Some((_, src)) => KeyStatusDto {
+        Some((val, src)) => KeyStatusDto {
             has_key: true,
             source: src.to_string(),
+            masked: Some(mask_secret_middle(val.as_str())),
         },
         None => KeyStatusDto {
             has_key: false,
             source: "none".to_string(),
+            masked: None,
         },
     }
 }

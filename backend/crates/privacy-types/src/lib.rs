@@ -45,7 +45,7 @@ impl PublicText {
     pub fn new(text: impl Into<String>) -> Self {
         // PublicText::new(text) wraps verified public/non-local text for Web-lane usage
         // Called from: crates/lane-web/src/**, crates/egress/src/lib.rs, src-tauri/src/orchestrator/lane_router.rs
-        // Connects to: consumed by crates/egress/src/lib.rs and crates/lane-web/src/gemini_summarizer.rs
+        // Connects to: consumed by crates/egress/src/lib.rs and crates/lane-web/src/cloud_llm.rs
         Self(text.into())
     }
 
@@ -182,7 +182,7 @@ impl PublicContext {
     pub fn new(user_query: UserQuery) -> Self {
         // PublicContext::new() initializes an empty untainted context for Lane W execution
         // Called from: src-tauri/src/orchestrator/lane_router.rs and engine.rs
-        // Connects to: crates/lane-web/src/gemini_summarizer.rs and crates/egress/src/lib.rs
+        // Connects to: crates/lane-web/src/cloud_llm.rs and crates/egress/src/lib.rs
         Self {
             user_query,
             summary_public: PublicText::new(String::new()),
@@ -219,20 +219,20 @@ impl PublicContext {
     pub fn add_web_excerpt(&mut self, excerpt: PublicText) {
         // PublicContext::add_web_excerpt() appends a fetched public web snippet to Lane W context
         // Called from: src-tauri/src/orchestrator/engine.rs after search_web / fetch_page
-        // Connects to: crates/lane-web/src/gemini_summarizer.rs
+        // Connects to: crates/lane-web/src/cloud_llm.rs
         self.web_excerpts.push(excerpt);
     }
 
     pub fn user_query(&self) -> &UserQuery {
         // PublicContext::user_query() borrows the current turn's UserQuery
-        // Called from: crates/lane-web/src/gemini_summarizer.rs and crates/egress/src/lib.rs
+        // Called from: crates/lane-web/src/cloud_llm.rs and crates/egress/src/lib.rs
         // Connects to: Gemini summarization payload builder
         &self.user_query
     }
 
     pub fn web_excerpts(&self) -> &[PublicText] {
         // PublicContext::web_excerpts() returns the collected public web excerpts
-        // Called from: crates/lane-web/src/gemini_summarizer.rs
+        // Called from: crates/lane-web/src/cloud_llm.rs
         // Connects to: Gemini / local web summarization prompt builder
         &self.web_excerpts
     }

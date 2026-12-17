@@ -83,9 +83,25 @@ export function PrivacyDashboard() {
             {status.localLlmOnline ? "online" : "offline — Find Mode active"})
           </div>
           <div className="text-[11px] text-slate-300">
-            • Web Lane: <strong>{status.webProvider}</strong> • Summarizer:{" "}
-            <strong>{status.webSummarizer}</strong>
+            • Web Lane: <strong>{status.webProvider}</strong> • Web Responder:{" "}
+            <strong>{status.webSummarizerLabel}</strong> ({status.configuredCloudProviders} cloud{" "}
+            {status.configuredCloudProviders === 1 ? "provider" : "providers"} configured)
           </div>
+          {(status.braveKey.hasKey || status.tavilyKey.hasKey) && (
+            <div className="text-[11px] text-slate-300">
+              • Search API Keys:{" "}
+              {status.braveKey.hasKey && (
+                <span className="mr-2 font-mono text-[10.5px] text-sky-300">
+                  Brave: {status.braveKey.masked ?? "configured"} ({status.braveKey.source})
+                </span>
+              )}
+              {status.tavilyKey.hasKey && (
+                <span className="font-mono text-[10.5px] text-sky-300">
+                  Tavily: {status.tavilyKey.masked ?? "configured"} ({status.tavilyKey.source})
+                </span>
+              )}
+            </div>
+          )}
           <div className="text-[11px] text-slate-300">
             • Storage Protection: <strong>{status.osDiskEncryption}</strong>
           </div>

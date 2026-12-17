@@ -8,7 +8,7 @@
 // ============================================================================
 
 export type LanePlan = "local" | "web" | "hybrid";
-export type WebSummarizerMode = "local" | "gemini";
+export type LlmKind = "gemini" | "openai_compatible" | "anthropic";
 export type SearchScope = "auto" | "device" | "web";
 export type WindowMode =
   | "orb"
@@ -58,13 +58,14 @@ export interface StoredMessage {
   tokenCount: number;
   createdAt: number;
   sources: SourceCard[];
+  provenance: ProvenanceDto | null;
 }
 
 export interface ChatSummary {
   id: string;
   title: string;
   localModelName: string;
-  webSummarizer: WebSummarizerMode;
+  webSummarizer: string;
   laneTaint: "clean" | "local_touched";
   isPinned: boolean;
   updatedAt: number;
@@ -139,7 +140,8 @@ export interface IndexProgressSnapshot {
 
 export interface KeyStatusDto {
   hasKey: boolean;
-  source: "keychain" | "dev_env" | "none";
+  source: string;
+  masked: string | null;
 }
 
 export interface ToolManifestDto {
@@ -158,8 +160,8 @@ export interface PrivacyStatusDto {
   localModel: string;
   localLlmOnline: boolean;
   webProvider: string;
-  webSummarizer: WebSummarizerMode;
-  geminiKey: KeyStatusDto;
+  webSummarizerLabel: string;
+  configuredCloudProviders: number;
   braveKey: KeyStatusDto;
   tavilyKey: KeyStatusDto;
   osDiskEncryption: string;
@@ -201,11 +203,63 @@ export interface ModelCatalogEntry {
 export interface ProviderStatusDto {
   webProvider: string;
   searxngBaseUrl: string | null;
-  webSummarizer: WebSummarizerMode;
-  geminiModelId: string;
-  geminiKey: KeyStatusDto;
   braveKey: KeyStatusDto;
   tavilyKey: KeyStatusDto;
+}
+
+export interface LlmProviderDto {
+  id: string;
+  name: string;
+  kind: LlmKind;
+  baseUrl: string;
+  modelId: string;
+  enabled: boolean;
+  keyMasked: string | null;
+  keySource: "keychain" | "dev_env" | "missing";
+  isActive: boolean;
+  lastTestOk: boolean | null;
+  lastTestAt: number | null;
+  lastTestMessage: string;
+}
+
+export interface LlmProviderInput {
+  id?: string;
+  name: string;
+  kind: LlmKind;
+  baseUrl: string;
+  modelId: string;
+  apiKey?: string | null;
+  enabled: boolean;
+}
+
+export interface ConnectionTestDto {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface AnsweredByDto {
+  kind: "local_model" | "cloud_model" | "none";
+  name: string;
+  model: string;
+  keySource: string | null;
+}
+
+export interface WebProvenanceDto {
+  provider: string;
+  hits: number;
+  query: string;
+  error: string | null;
+}
+
+export interface ProvenanceDto {
+  plan: "local" | "web" | "hybrid";
+  routing: string;
+  answeredBy: AnsweredByDto;
+  web: WebProvenanceDto | null;
+  deviceFiles: number;
+  notes: string[];
+  offerWeb: boolean;
 }
 
 export interface McpServerRow {
@@ -232,7 +286,7 @@ export type ChatStreamEvent =
         messageId: string;
         plan: LanePlan;
         localModel: string | null;
-        webSummarizer: WebSummarizerMode | null;
+        webSummarizer: string | null;
       };
     }
   | {
@@ -281,6 +335,10 @@ export type ChatStreamEvent =
   | { event: "sourcesChecked"; data: { sources: SourceCard[] } }
   | {
       event: "turnCompleted";
-      data: { messageId: string; totalLatencyMs: number };
+      data: {
+        messageId: string;
+        totalLatencyMs: number;
+        provenance: ProvenanceDto | null;
+      };
     }
   | { event: "turnError"; data: { message: string; recoverable: boolean } };

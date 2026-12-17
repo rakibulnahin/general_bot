@@ -58,6 +58,7 @@ pub struct StoredMessage {
     pub scrubbed: bool,
     pub token_count: i64,
     pub created_at: i64,
+    pub provenance_json: String,
     pub sources: Vec<StoredSourceRow>,
 }
 
@@ -184,7 +185,7 @@ pub fn get_chat_detail(pools: &StoragePools, chat_id: &str) -> Result<ChatDetail
         .ok_or_else(|| StorageError::NotFound(format!("Chat {chat_id}")))?;
 
     let mut stmt = conn.prepare(
-        "SELECT seq, id, chat_id, role, content, origin_tag, lane, status, scrubbed, token_count, created_at
+        "SELECT seq, id, chat_id, role, content, origin_tag, lane, status, scrubbed, token_count, created_at, provenance_json
          FROM messages WHERE chat_id = ?1 ORDER BY seq ASC",
     )?;
     let mut messages: Vec<StoredMessage> = stmt
@@ -201,6 +202,7 @@ pub fn get_chat_detail(pools: &StoragePools, chat_id: &str) -> Result<ChatDetail
                 scrubbed: r.get::<_, i64>(8)? != 0,
                 token_count: r.get(9)?,
                 created_at: r.get(10)?,
+                provenance_json: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
                 sources: Vec::new(),
             })
         })?
@@ -311,17 +313,18 @@ pub fn finalize_assistant_message(
     content: &str,
     origin_tag: &str,
     status: &str,
+    provenance_json: &str,
     sources: &[StoredSourceRow],
 ) -> Result<(), StorageError> {
-    // finalize_assistant_message() commits the completed assistant text and verified citations atomically
+    // finalize_assistant_message() commits the completed assistant text, provenance metadata, and verified citations atomically
     // Called from: src-tauri/src/orchestrator/engine.rs upon turn completion
     // Connects to: app.db tables `messages`, `messages_fts` (via trigger), and `message_sources`
     let mut conn = pools.app.get()?;
     let tx = conn.transaction()?;
     let approx_tokens = (content.len() / 4) as i64;
     tx.execute(
-        "UPDATE messages SET content = ?1, origin_tag = ?2, status = ?3, token_count = ?4 WHERE id = ?5",
-        params![content, origin_tag, status, approx_tokens, message_id],
+        "UPDATE messages SET content = ?1, origin_tag = ?2, status = ?3, token_count = ?4, provenance_json = ?5 WHERE id = ?6",
+        params![content, origin_tag, status, approx_tokens, provenance_json, message_id],
     )?;
 
     for src in sources {

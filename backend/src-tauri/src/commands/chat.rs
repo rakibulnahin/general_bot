@@ -1,9 +1,8 @@
 // ============================================================================
 // FILE SUMMARY: Chat lifecycle & streaming turn IPC commands (`get_app_info`,
 // `send_message`, `cancel_turn`, `list_chats`, `create_chat`, `get_chat`,
-// `toggle_pin_chat`, `delete_chat`) matching §7.2 of architecture.md and
-// hydrating persisted `StoredSourceRow` entries with live `openAllowed`,
-// `stale`, and `offline` flags.
+// `toggle_pin_chat`, `delete_chat`) hydrating persisted messages with live
+// `openAllowed` citation flags and per-response `ProvenanceDto` badges.
 // CONNECTIONS:
 //   - Invoked by: frontend/src/shared/lib/tauriClient.ts and
 //     frontend/src/features/chat/useChatStore.ts.
@@ -16,7 +15,7 @@ use crate::orchestrator::engine::run_chat_turn;
 use crate::orchestrator::verifier::{
     check_local_file_freshness, is_executable_or_active_content,
 };
-use crate::orchestrator::{ChatStreamEvent, SourceCardDto};
+use crate::orchestrator::{ChatStreamEvent, ProvenanceDto, SourceCardDto};
 use crate::sidecar::default_recommended_model_id;
 use crate::state::AppState;
 use serde::Serialize;
@@ -56,6 +55,7 @@ pub struct StoredMessageDto {
     pub scrubbed: bool,
     pub token_count: i64,
     pub created_at: i64,
+    pub provenance: Option<ProvenanceDto>,
     pub sources: Vec<SourceCardDto>,
 }
 
@@ -67,13 +67,18 @@ pub struct ChatDetailDto {
 }
 
 fn hydrate_chat_detail_dto(pools: &StoragePools, detail: ChatDetail) -> ChatDetailDto {
-    // hydrate_chat_detail_dto() enriches stored message_sources rows with live freshness and openAllowed flags
+    // hydrate_chat_detail_dto() enriches stored messages with parsed ProvenanceDto and live openAllowed citation flags
     // Called from: create_chat() and get_chat() in backend/src-tauri/src/commands/chat.rs
     // Connects to: check_local_file_freshness() and is_executable_or_active_content() in verifier.rs
     let messages = detail
         .messages
         .into_iter()
         .map(|m| {
+            let provenance = if m.provenance_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<ProvenanceDto>(&m.provenance_json).ok()
+            };
             let sources = m
                 .sources
                 .into_iter()
@@ -115,6 +120,7 @@ fn hydrate_chat_detail_dto(pools: &StoragePools, detail: ChatDetail) -> ChatDeta
                 scrubbed: m.scrubbed,
                 token_count: m.token_count,
                 created_at: m.created_at,
+                provenance,
                 sources,
             }
         })
@@ -194,7 +200,6 @@ pub fn list_chats(
 pub fn create_chat(
     state: State<'_, AppState>,
     local_model: Option<String>,
-    web_summarizer: Option<String>,
 ) -> Result<ChatDetailDto, AppError> {
     // create_chat() creates and persists a fresh untainted chat session
     // Called from: frontend/src/features/chat/useChatStore.ts
@@ -203,18 +208,14 @@ pub fn create_chat(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| get_setting_string(&state.pools, "local_model").ok().flatten())
         .unwrap_or_else(default_recommended_model_id);
-    let web_sum = web_summarizer
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| get_setting_string(&state.pools, "web_summarizer").ok().flatten())
-        .unwrap_or_else(|| "local".to_string());
-    let summary = db_create_chat(&state.pools, "New Chat", &model, &web_sum, "gemini-2.5-flash")?;
+    let summary = db_create_chat(&state.pools, "New Chat", &model, "local", "")?;
     let detail = get_chat_detail(&state.pools, &summary.id)?;
     Ok(hydrate_chat_detail_dto(&state.pools, detail))
 }
 
 #[tauri::command]
 pub fn get_chat(state: State<'_, AppState>, chat_id: String) -> Result<ChatDetailDto, AppError> {
-    // get_chat() loads full messages, verified citation cards (with openAllowed), and laneTaint badge for a chat
+    // get_chat() loads full messages, verified citation cards (with openAllowed), provenance badges, and laneTaint
     // Called from: frontend/src/features/chat/useChatStore.ts
     // Connects to: storage::repo::chats_repo::get_chat_detail() and hydrate_chat_detail_dto()
     let detail = get_chat_detail(&state.pools, &chat_id)?;

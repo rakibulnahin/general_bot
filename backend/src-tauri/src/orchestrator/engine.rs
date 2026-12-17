@@ -1,29 +1,37 @@
 // ============================================================================
-// FILE SUMMARY: Master Two-Lane Turn Execution Engine (§4.4, §6.2.5, §6.7, §6.8)
-// orchestrating Lane L (Local), Lane W (Web), and Hybrid turns with deterministic
-// fast paths, max-3 tool iteration cap, single query-refinement retry, protected
-// `ask`-path prompt, Web-only Gemini or local summarization, local-only hybrid
-// merging, and graceful no-LLM fallback.
+// FILE SUMMARY: Core Two-Lane Turn Execution Engine (§6.2) coordinating:
+//   - Dynamic `RouteDecision` (with interactive 1-click "Search the web?" offer
+//     when an ambiguous Auto query finds 0 matching device files)
+//   - Lane L (air-gapped local search, path guardrails, local Ollama synthesis)
+//   - Lane W (free keyless DuckDuckGo / Wikipedia + optional Brave/Tavily/SearxNG
+//     search, SSRF-safe page reader, and multi-provider `CloudWebLlm` synthesis)
+//   - Full per-response `ProvenanceDto` tracking (exact model, API key source,
+//     web search provider & hit count, device file count, and fallback notes).
 // CONNECTIONS:
-//   - Called by: src-tauri/src/commands/chat.rs (`send_message` command).
-//   - Calls: src-tauri/src/orchestrator/{lane_router,memory,verifier}.rs,
-//     crates/lane-local/src/{hybrid_ranker,loopback_llm,tools}.rs,
-//     crates/lane-web/src/{search,fetch_page,gemini_summarizer}.rs, and
-//     crates/storage/src/repo/{chats_repo,audit_repo,settings_repo}.rs.
+//   - Invoked by: src-tauri/src/commands/chat.rs (`send_message`) and
+//     src-tauri/src/commands/settings.rs (`resolve_web_provider_config`).
+//   - Calls: lane_router, memory, verifier, crates/lane-local, crates/lane-web,
+//     and crates/storage/src/repo/{chats_repo,llm_repo,audit_repo,settings_repo}.rs.
 // ============================================================================
 
 use crate::approval_gate::ApprovalDecision;
+use crate::commands::models::{
+    active_web_summarizer_label, ensure_default_llm_providers_seeded, ACTIVE_WEB_LLM_SETTING,
+};
 use crate::error::AppError;
 use crate::key_store::load_secret;
 use crate::orchestrator::lane_router::{build_safe_web_query, classify_turn_plan};
 use crate::orchestrator::memory::{
     build_public_context_for_turn, pack_local_lane_context, spawn_post_turn_memory_maintenance,
 };
-use crate::orchestrator::verifier::{verify_and_build_sources, CandidateSourceSlot};
-use crate::orchestrator::{ChatStreamEvent, LanePlan};
 use crate::pii_advisory::redact_path_for_log;
+use crate::orchestrator::verifier::{verify_and_build_sources, CandidateSourceSlot};
+use crate::orchestrator::{
+    AnsweredByDto, ChatStreamEvent, LanePlan, ProvenanceDto, WebProvenanceDto,
+};
 use crate::sidecar::default_recommended_model_id;
 use crate::state::AppState;
+use egress::CloudWireKind;
 use lane_local::hybrid_ranker::{hybrid_search_local, RankedLocalHit};
 use lane_local::indexer::sync_recent_top_level_changes;
 use lane_local::loopback_llm::LaneLMessage;
@@ -31,9 +39,11 @@ use lane_local::tools::{
     execute_read_file_chunk, execute_search_local, execute_set_guardrail, local_tool_manifests,
     manifests_to_openai_tools,
 };
+use lane_web::cloud_llm::{CloudLlmConfig, CloudWebLlm};
 use lane_web::fetch_page::fetch_and_extract_page;
-use lane_web::gemini_summarizer::GeminiWebSummarizer;
-use lane_web::search::{execute_web_search, WebProviderConfig, WebSearchHit};
+use lane_web::search::{
+    execute_web_search, search_duckduckgo_free, WebProviderConfig, WebSearchHit,
+};
 use privacy_types::{PublicContext, PublicText, UserQuery};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -42,10 +52,12 @@ use storage::repo::chats_repo::{
     finalize_assistant_message, get_chat_detail, insert_message, mark_chat_local_touched,
     update_chat_title_if_default,
 };
+use storage::repo::llm_repo::{get_llm_provider, list_llm_providers};
 use storage::repo::settings_repo::get_setting_string;
 use storage::LocalText;
 use tauri::ipc::Channel;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 pub async fn run_chat_turn(
     state: &AppState,
@@ -59,6 +71,8 @@ pub async fn run_chat_turn(
     // Called from: send_message() in backend/src-tauri/src/commands/chat.rs
     // Connects to: Lane L (lane-local), Lane W (lane-web), Verifier, app.db, and React UI Channel
     let turn_start = Instant::now();
+    ensure_default_llm_providers_seeded(&state.pools);
+
     let user_query = UserQuery::from_typed_input(raw_prompt)?;
     let _ = update_chat_title_if_default(&state.pools, chat_id, user_query.as_str());
 
@@ -81,12 +95,9 @@ pub async fn run_chat_turn(
     } else {
         detail.chat.local_model_name.clone()
     };
-    let web_summarizer_mode = get_setting_string(&state.pools, "web_summarizer")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| detail.chat.web_summarizer.clone());
 
-    let plan = classify_turn_plan(user_query.as_str(), scope);
+    let route = classify_turn_plan(user_query.as_str(), scope);
+    let plan = route.plan;
     let assistant_msg_id = insert_message(
         &state.pools,
         chat_id,
@@ -98,6 +109,7 @@ pub async fn run_chat_turn(
     )?;
 
     let local_llm_online = state.loopback_llm.probe_health().await;
+    let web_label = active_web_summarizer_label(&state.pools);
     let _ = channel.send(ChatStreamEvent::TurnStarted {
         message_id: assistant_msg_id.clone(),
         plan,
@@ -106,7 +118,7 @@ pub async fn run_chat_turn(
         } else {
             None
         },
-        web_summarizer: Some(web_summarizer_mode.clone()),
+        web_summarizer: Some(web_label),
     });
 
     let _ = record_audit_event(
@@ -116,7 +128,7 @@ pub async fn run_chat_turn(
         "lane_route",
         "orchestrator:lane_router",
         "system",
-        &format!("Routed turn to {:?} lane (scope={scope})", plan),
+        &format!("{} (scope={scope})", route.reason),
         "allowed",
         Some(0),
     );
@@ -127,13 +139,16 @@ pub async fn run_chat_turn(
 
     let mut local_hits: Vec<RankedLocalHit> = Vec::new();
     let mut web_hits: Vec<WebSearchHit> = Vec::new();
+    let mut provenance_notes: Vec<String> = Vec::new();
+    let mut web_provenance: Option<WebProvenanceDto> = None;
+    let mut guardrail_executed = false;
 
     // ---------------- LANE L SUBTASK (AIR-GAPPED) ----------------
     if matches!(plan, LanePlan::Local | LanePlan::Hybrid) {
         if cancel.is_cancelled() {
             return Err(AppError::Blocked("Turn cancelled".to_string()));
         }
-        local_hits = run_lane_l_retrieval_and_tools(
+        let (hits, did_guardrail) = run_lane_l_retrieval_and_tools(
             state,
             chat_id,
             &assistant_msg_id,
@@ -145,10 +160,62 @@ pub async fn run_chat_turn(
             &channel,
         )
         .await?;
+        local_hits = hits;
+        guardrail_executed = did_guardrail;
 
         if !local_hits.is_empty() {
             mark_chat_local_touched(&state.pools, chat_id)?;
         }
+    }
+
+    // Dynamic Auto Offer: if an ambiguous Auto query found 0 local files (and wasn't a guardrail rule), ask to search the web!
+    if matches!(plan, LanePlan::Local)
+        && route.is_ambiguous_auto
+        && !route.is_guardrail_command
+        && !guardrail_executed
+        && local_hits.is_empty()
+    {
+        let offer_msg = format!(
+            "I checked your indexed device folders and couldn't find any matching local files for **\"{}\"**.\n\nWould you like me to search the web for this instead?",
+            user_query.as_str()
+        );
+        let _ = channel.send(ChatStreamEvent::Token {
+            delta: offer_msg.clone(),
+        });
+
+        let provenance = ProvenanceDto {
+            plan,
+            routing: route.reason,
+            answered_by: AnsweredByDto {
+                kind: "none".to_string(),
+                name: "Local Device Index".to_string(),
+                model: "0 matching files".to_string(),
+                key_source: None,
+            },
+            web: None,
+            device_files: 0,
+            notes: vec!["No matching files found on device — click below to search the web.".to_string()],
+            offer_web: true,
+        };
+        let prov_json = serde_json::to_string(&provenance).unwrap_or_default();
+        finalize_assistant_message(
+            &state.pools,
+            &assistant_msg_id,
+            &offer_msg,
+            "user_prompt",
+            "complete",
+            &prov_json,
+            &[],
+        )?;
+        let _ = channel.send(ChatStreamEvent::SourcesChecked {
+            sources: Vec::new(),
+        });
+        let _ = channel.send(ChatStreamEvent::TurnCompleted {
+            message_id: assistant_msg_id,
+            total_latency_ms: turn_start.elapsed().as_millis() as u64,
+            provenance: Some(provenance),
+        });
+        return Ok(());
     }
 
     // ---------------- LANE W SUBTASK (NO LOCAL DATA) ----------------
@@ -157,7 +224,8 @@ pub async fn run_chat_turn(
             return Err(AppError::Blocked("Turn cancelled".to_string()));
         }
         let provider_cfg = resolve_web_provider_config(state);
-        let provider_label = web_provider_label(&provider_cfg);
+        let mut active_provider_name = provider_cfg.display_name().to_string();
+        let dest_host = provider_cfg.destination_host_label();
 
         let maybe_web_query = build_safe_web_query(
             state,
@@ -171,7 +239,7 @@ pub async fn run_chat_turn(
             } else {
                 None
             },
-            provider_label,
+            dest_host,
             &channel,
         )
         .await?;
@@ -184,46 +252,91 @@ pub async fn run_chat_turn(
                 query_summary: web_query.as_str().to_string(),
             });
 
-            if let Ok(hits) =
-                execute_web_search(&state.egress, Some(chat_id.to_string()), &provider_cfg, &web_query)
-                    .await
+            let mut search_error: Option<String> = None;
+            match execute_web_search(
+                &state.egress,
+                Some(chat_id.to_string()),
+                &provider_cfg,
+                &web_query,
+            )
+            .await
             {
-                let elapsed = t0.elapsed().as_millis() as u64;
-                let _ = channel.send(ChatStreamEvent::ToolCompleted {
-                    tool_name: "search_web".to_string(),
-                    hit_count: hits.len(),
-                    latency_ms: elapsed,
-                });
-                let _ = channel.send(ChatStreamEvent::EgressRecorded {
-                    purpose: "web_search".to_string(),
-                    host: provider_label.to_string(),
-                    bytes_out: web_query.as_str().len(),
-                });
-
-                for hit in hits.iter().take(2) {
-                    if let Ok(page_text) = fetch_and_extract_page(
-                        &state.egress,
-                        Some(chat_id.to_string()),
-                        &hit.url,
-                    )
-                    .await
-                    {
-                        public_ctx.add_web_excerpt(PublicText::new(format!(
-                            "Title: {}\nURL: {}\nContent: {}",
-                            hit.title.as_str(),
-                            hit.url.as_str(),
-                            page_text.as_str()
-                        )));
-                    } else {
-                        public_ctx.add_web_excerpt(PublicText::new(format!(
-                            "Title: {}\nURL: {}\nSnippet: {}",
-                            hit.title.as_str(),
-                            hit.url.as_str(),
-                            hit.snippet.as_str()
-                        )));
+                Ok(hits) if !hits.is_empty() => {
+                    web_hits = hits;
+                }
+                Ok(_empty) => {
+                    if !matches!(provider_cfg, WebProviderConfig::DuckDuckGoFree) {
+                        if let Ok(fallback_hits) = search_duckduckgo_free(
+                            &state.egress,
+                            Some(chat_id.to_string()),
+                            &web_query,
+                        )
+                        .await
+                        {
+                            if !fallback_hits.is_empty() {
+                                provenance_notes.push(format!(
+                                    "{active_provider_name} returned 0 results — fell back to DuckDuckGo (Free)."
+                                ));
+                                active_provider_name = "DuckDuckGo (Free)".to_string();
+                                web_hits = fallback_hits;
+                            }
+                        }
                     }
                 }
-                for hit in hits.iter().skip(2) {
+                Err(err) => {
+                    let primary_err = err.to_string();
+                    if !matches!(provider_cfg, WebProviderConfig::DuckDuckGoFree) {
+                        match search_duckduckgo_free(
+                            &state.egress,
+                            Some(chat_id.to_string()),
+                            &web_query,
+                        )
+                        .await
+                        {
+                            Ok(fallback_hits) if !fallback_hits.is_empty() => {
+                                provenance_notes.push(format!(
+                                    "{active_provider_name} failed ({primary_err}) — fell back to DuckDuckGo (Free)."
+                                ));
+                                active_provider_name = "DuckDuckGo (Free)".to_string();
+                                web_hits = fallback_hits;
+                            }
+                            _ => {
+                                search_error = Some(primary_err);
+                            }
+                        }
+                    } else {
+                        search_error = Some(primary_err);
+                    }
+                }
+            }
+
+            let elapsed = t0.elapsed().as_millis() as u64;
+            let _ = channel.send(ChatStreamEvent::ToolCompleted {
+                tool_name: "search_web".to_string(),
+                hit_count: web_hits.len(),
+                latency_ms: elapsed,
+            });
+            let _ = channel.send(ChatStreamEvent::EgressRecorded {
+                purpose: "web_search".to_string(),
+                host: dest_host.to_string(),
+                bytes_out: web_query.as_str().len(),
+            });
+
+            for hit in web_hits.iter().take(2) {
+                if let Ok(page_text) = fetch_and_extract_page(
+                    &state.egress,
+                    Some(chat_id.to_string()),
+                    &hit.url,
+                )
+                .await
+                {
+                    public_ctx.add_web_excerpt(PublicText::new(format!(
+                        "Title: {}\nURL: {}\nContent: {}",
+                        hit.title.as_str(),
+                        hit.url.as_str(),
+                        page_text.as_str()
+                    )));
+                } else {
                     public_ctx.add_web_excerpt(PublicText::new(format!(
                         "Title: {}\nURL: {}\nSnippet: {}",
                         hit.title.as_str(),
@@ -231,8 +344,24 @@ pub async fn run_chat_turn(
                         hit.snippet.as_str()
                     )));
                 }
-                web_hits = hits;
             }
+            for hit in web_hits.iter().skip(2) {
+                public_ctx.add_web_excerpt(PublicText::new(format!(
+                    "Title: {}\nURL: {}\nSnippet: {}",
+                    hit.title.as_str(),
+                    hit.url.as_str(),
+                    hit.snippet.as_str()
+                )));
+            }
+
+            web_provenance = Some(WebProvenanceDto {
+                provider: active_provider_name,
+                hits: web_hits.len(),
+                query: web_query.as_str().to_string(),
+                error: search_error,
+            });
+        } else {
+            provenance_notes.push("Outbound web query was cancelled by user preview.".to_string());
         }
     }
 
@@ -272,24 +401,24 @@ pub async fn run_chat_turn(
     }
 
     // ---------------- SYNTHESIS (RESPECTING ONE-WAY VALVE) ----------------
-    let (raw_answer, answer_origin) = match plan {
+    let (raw_answer, answer_origin, answered_by) = match plan {
         LanePlan::Web => {
-            let text = synthesize_web_only(
+            let (text, responder) = synthesize_web_only(
                 state,
                 chat_id,
-                &web_summarizer_mode,
                 &local_model,
                 local_llm_online,
                 &public_ctx,
                 &user_query,
                 &slots,
+                &mut provenance_notes,
                 &channel,
             )
             .await?;
-            (text, "web_result")
+            (text, "web_result", responder)
         }
         LanePlan::Local => {
-            let text = synthesize_on_local_model_or_fallback(
+            let (text, responder) = synthesize_on_local_model_or_fallback(
                 state,
                 &local_model,
                 local_llm_online,
@@ -304,11 +433,14 @@ pub async fn run_chat_turn(
             } else {
                 "local_file"
             };
-            (text, orig)
+            (text, orig, responder)
         }
         LanePlan::Hybrid => {
-            // §6.2.5: Hybrid merge MUST happen on the local model (or side-by-side list if no local LLM)
-            let text = synthesize_on_local_model_or_fallback(
+            provenance_notes.push(
+                "Hybrid privacy rule: merged locally so device file contents never touch cloud APIs."
+                    .to_string(),
+            );
+            let (text, responder) = synthesize_on_local_model_or_fallback(
                 state,
                 &local_model,
                 local_llm_online,
@@ -318,7 +450,7 @@ pub async fn run_chat_turn(
                 &channel,
             )
             .await?;
-            (text, "mixed")
+            (text, "mixed", responder)
         }
     };
 
@@ -331,12 +463,33 @@ pub async fn run_chat_turn(
         &slots,
     );
 
+    let cited_local_files = ui_cards
+        .iter()
+        .filter(|c| c.source_type == "local_file")
+        .count();
+
+    let provenance = ProvenanceDto {
+        plan,
+        routing: route.reason,
+        answered_by,
+        web: web_provenance,
+        device_files: if cited_local_files > 0 {
+            cited_local_files
+        } else {
+            local_hits.len()
+        },
+        notes: provenance_notes,
+        offer_web: false,
+    };
+    let prov_json = serde_json::to_string(&provenance).unwrap_or_default();
+
     finalize_assistant_message(
         &state.pools,
         &assistant_msg_id,
         &verified_answer,
         answer_origin,
         "complete",
+        &prov_json,
         &stored_sources,
     )?;
 
@@ -345,6 +498,7 @@ pub async fn run_chat_turn(
     let _ = channel.send(ChatStreamEvent::TurnCompleted {
         message_id: assistant_msg_id,
         total_latency_ms: total_ms,
+        provenance: Some(provenance),
     });
 
     spawn_post_turn_memory_maintenance(
@@ -370,12 +524,13 @@ async fn run_lane_l_retrieval_and_tools(
     local_llm_online: bool,
     packed_ctx: &LocalText,
     channel: &Channel<ChatStreamEvent>,
-) -> Result<Vec<RankedLocalHit>, AppError> {
+) -> Result<(Vec<RankedLocalHit>, bool), AppError> {
     // run_lane_l_retrieval_and_tools() executes max-3 Lane L tool calls or deterministic search_local + 1 retry
     // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
     // Connects to: crates/lane-local/src/{tools,hybrid_ranker,loopback_llm}.rs and protected-path ApprovalGate
     let mut collected_hits: Vec<RankedLocalHit> = Vec::new();
     let mut allowed_file_ids: HashSet<String> = HashSet::new();
+    let mut did_guardrail = false;
 
     sync_recent_top_level_changes(
         &state.pools,
@@ -433,8 +588,9 @@ async fn run_lane_l_retrieval_and_tools(
             hit_count: hits.len(),
             latency_ms: t0.elapsed().as_millis() as u64,
         });
-        collected_hits = filter_ask_protected_hits(state, chat_id, message_id, hits, channel).await;
-        return Ok(collected_hits);
+        collected_hits =
+            filter_ask_protected_hits(state, chat_id, message_id, hits, channel).await;
+        return Ok((collected_hits, false));
     }
 
     let manifests = local_tool_manifests();
@@ -539,6 +695,7 @@ async fn run_lane_l_retrieval_and_tools(
                     if let Ok(rule) =
                         execute_set_guardrail(&state.pools, &state.rules, chat_id, &tc.arguments)
                     {
+                        did_guardrail = true;
                         let _ = record_audit_event(
                             &state.pools,
                             chat_id,
@@ -580,7 +737,7 @@ async fn run_lane_l_retrieval_and_tools(
         }
     }
 
-    if collected_hits.is_empty() {
+    if collected_hits.is_empty() && !did_guardrail {
         let rule_snap = state.rules.load();
         let fallback_hits = hybrid_search_local(
             &state.pools,
@@ -611,7 +768,7 @@ async fn run_lane_l_retrieval_and_tools(
             break;
         }
     }
-    Ok(deduped_hits)
+    Ok((deduped_hits, did_guardrail))
 }
 
 async fn filter_ask_protected_hits(
@@ -621,50 +778,44 @@ async fn filter_ask_protected_hits(
     hits: Vec<RankedLocalHit>,
     channel: &Channel<ChatStreamEvent>,
 ) -> Vec<RankedLocalHit> {
-    // filter_ask_protected_hits() pauses on PermissionModal (kind="protected_path") for Ask-guarded local files (§6.4-E)
+    // filter_ask_protected_hits() pauses on `ask`-policy hits until user clicks Allow Once / Deny in PermissionModal
     // Called from: run_lane_l_retrieval_and_tools() in backend/src-tauri/src/orchestrator/engine.rs
-    // Connects to: ApprovalGate::wait_for_decision() and app.db `audit_events`
+    // Connects to: ApprovalGate::wait_for_decision() and app.db audit_events
     let mut approved = Vec::with_capacity(hits.len());
     for hit in hits {
-        if hit.requires_ask_rule_id.is_some() {
-            let (req_id, rx) = state.approvals.register_prompt();
-            let _ = channel.send(ChatStreamEvent::PermissionRequired {
-                request_id: req_id.clone(),
-                kind: "protected_path".to_string(),
-                destination: "Local model (stays on device)".to_string(),
-                reason: "This path is protected by an Ask-before-access guardrail.".to_string(),
-                preview: hit.path.clone(),
-            });
-            match state.approvals.wait_for_decision(&req_id, rx).await {
-                ApprovalDecision::Approved { .. } => {
-                    let _ = record_audit_event(
-                        &state.pools,
-                        chat_id,
-                        Some(message_id),
-                        "permission_prompt",
-                        "guardrail:protected_path",
-                        "local",
-                        &format!("User approved local read of {}", redact_path_for_log(&hit.path)),
-                        "user_approved",
-                        None,
-                    );
-                    approved.push(hit);
-                }
-                ApprovalDecision::Denied => {
-                    let _ = record_audit_event(
-                        &state.pools,
-                        chat_id,
-                        Some(message_id),
-                        "permission_prompt",
-                        "guardrail:protected_path",
-                        "local",
-                        &format!("User denied local read of {}", redact_path_for_log(&hit.path)),
-                        "user_denied",
-                        None,
-                    );
-                }
-            }
-        } else {
+        if hit.requires_ask_rule_id.is_none() {
+            approved.push(hit);
+            continue;
+        }
+        let (req_id, rx) = state.approvals.register_prompt();
+        let _ = channel.send(ChatStreamEvent::PermissionRequired {
+            request_id: req_id.clone(),
+            kind: "protected_path".to_string(),
+            destination: "Local Assistant Context (never sent to cloud)".to_string(),
+            reason: format!(
+                "File '{}' is inside an Ask-Protected folder.",
+                hit.file_name
+            ),
+            preview: format!("{} ({})", hit.path, hit.locator_detail),
+        });
+
+        let decision = state.approvals.wait_for_decision(&req_id, rx).await;
+        let outcome = match decision {
+            ApprovalDecision::Approved { .. } => "allowed",
+            ApprovalDecision::Denied => "denied",
+        };
+        let _ = record_audit_event(
+            &state.pools,
+            chat_id,
+            Some(message_id),
+            "protected_access",
+            "builtin:search_local",
+            "local",
+            &format!("Ask-protected access to {}", redact_path_for_log(&hit.path)),
+            outcome,
+            None,
+        );
+        if matches!(decision, ApprovalDecision::Approved { .. }) {
             approved.push(hit);
         }
     }
@@ -672,7 +823,7 @@ async fn filter_ask_protected_hits(
 }
 
 fn format_hits_for_tool_reply(hits: &[RankedLocalHit]) -> String {
-    // format_hits_for_tool_reply() serializes local search hits as untrusted delimited blocks for Lane L model context
+    // format_hits_for_tool_reply() serializes local search hits as untrusted delimited blocks with exact file paths
     // Called from: run_lane_l_retrieval_and_tools() in backend/src-tauri/src/orchestrator/engine.rs
     // Connects to: LoopbackLlmClient tool loop messages
     if hits.is_empty() {
@@ -693,42 +844,99 @@ fn format_hits_for_tool_reply(hits: &[RankedLocalHit]) -> String {
         .join("\n")
 }
 
+fn resolve_active_cloud_llm(
+    state: &AppState,
+) -> Option<(CloudLlmConfig, Zeroizing<String>)> {
+    // resolve_active_cloud_llm() loads the user-selected Cloud LLM provider and its secret key (or None if 'local' is active)
+    // Called from: synthesize_web_only() in backend/src-tauri/src/orchestrator/engine.rs
+    // Connects to: app_settings `active_web_llm`, storage::repo::llm_repo, and key_store::load_secret()
+    let choice = get_setting_string(&state.pools, ACTIVE_WEB_LLM_SETTING)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "local".to_string());
+
+    if choice == "local" {
+        return None;
+    }
+
+    let row = get_llm_provider(&state.pools, &choice)
+        .ok()
+        .flatten()
+        .filter(|p| p.enabled)
+        .or_else(|| {
+            list_llm_providers(&state.pools)
+                .ok()?
+                .into_iter()
+                .find(|p| p.enabled)
+        })?;
+
+    let (api_key, key_src) = load_secret(&row.key_ref)?;
+    let cfg = CloudLlmConfig {
+        provider_id: row.id,
+        provider_name: row.name,
+        wire_kind: CloudWireKind::from_kind_str(&row.kind),
+        base_url: row.base_url,
+        model_id: row.model_id,
+        key_source: key_src.to_string(),
+    };
+    Some((cfg, api_key))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn synthesize_web_only(
     state: &AppState,
     chat_id: &str,
-    web_summarizer_mode: &str,
     local_model: &str,
     local_llm_online: bool,
     public_ctx: &PublicContext,
     user_query: &UserQuery,
     slots: &[CandidateSourceSlot],
+    notes: &mut Vec<String>,
     channel: &Channel<ChatStreamEvent>,
-) -> Result<String, AppError> {
-    // synthesize_web_only() summarizes Lane W results via opt-in Gemini (PublicContext ONLY) or local LLM / results list
+) -> Result<(String, AnsweredByDto), AppError> {
+    // synthesize_web_only() summarizes Lane W results via the active Cloud LLM (PublicContext ONLY) or falls back to Local LLM
     // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
-    // Connects to: GeminiWebSummarizer::summarize_public_web() or synthesize_on_local_model_or_fallback()
-    if web_summarizer_mode == "gemini" {
-        if let Some((gemini_key, _src)) = load_secret("GEMINI_KEY") {
-            let gemini_model = get_setting_string(&state.pools, "gemini_model_id")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "gemini-2.5-flash".to_string());
-            let summarizer = GeminiWebSummarizer::new(state.egress.clone(), gemini_model);
-            let answer = summarizer
-                .summarize_public_web(
-                    Some(chat_id.to_string()),
-                    gemini_key,
-                    public_ctx,
-                    user_query,
-                    |delta| {
-                        let _ = channel.send(ChatStreamEvent::Token {
-                            delta: delta.to_string(),
-                        });
+    // Connects to: CloudWebLlm::stream_public_answer() or synthesize_on_local_model_or_fallback()
+    if let Some((cloud_cfg, api_key)) = resolve_active_cloud_llm(state) {
+        let provider_name = cloud_cfg.provider_name.clone();
+        let model_id = cloud_cfg.model_id.clone();
+        let key_source = cloud_cfg.key_source.clone();
+        let client = CloudWebLlm::new(state.egress.clone(), cloud_cfg);
+
+        match client
+            .stream_public_answer(
+                Some(chat_id.to_string()),
+                api_key,
+                public_ctx,
+                user_query,
+                |delta| {
+                    let _ = channel.send(ChatStreamEvent::Token {
+                        delta: delta.to_string(),
+                    });
+                },
+            )
+            .await
+        {
+            Ok(answer) => {
+                return Ok((
+                    answer,
+                    AnsweredByDto {
+                        kind: "cloud_model".to_string(),
+                        name: provider_name,
+                        model: model_id,
+                        key_source: Some(key_source),
                     },
-                )
-                .await?;
-            return Ok(answer);
+                ));
+            }
+            Err(cloud_err) => {
+                if local_llm_online {
+                    notes.push(format!(
+                        "{provider_name} ({model_id}) failed ({cloud_err}) — answered with Local model instead."
+                    ));
+                } else {
+                    return Err(AppError::from(cloud_err));
+                }
+            }
         }
     }
 
@@ -752,8 +960,8 @@ async fn synthesize_on_local_model_or_fallback(
     prompt: &str,
     slots: &[CandidateSourceSlot],
     channel: &Channel<ChatStreamEvent>,
-) -> Result<String, AppError> {
-    // synthesize_on_local_model_or_fallback() synthesizes cited answers on 127.0.0.1 or formats direct results if no LLM is running
+) -> Result<(String, AnsweredByDto), AppError> {
+    // synthesize_on_local_model_or_fallback() synthesizes cited answers on 127.0.0.1 or formats direct search matches if offline
     // Called from: run_chat_turn() and synthesize_web_only() in backend/src-tauri/src/orchestrator/engine.rs
     // Connects to: LoopbackLlmClient::chat_completion() and Tauri streaming Channel
     if !local_llm_online {
@@ -761,7 +969,15 @@ async fn synthesize_on_local_model_or_fallback(
         let _ = channel.send(ChatStreamEvent::Token {
             delta: direct.clone(),
         });
-        return Ok(direct);
+        return Ok((
+            direct,
+            AnsweredByDto {
+                kind: "none".to_string(),
+                name: "Direct Search".to_string(),
+                model: "No LLM running".to_string(),
+                key_source: None,
+            },
+        ));
     }
 
     let mut evidence_block = String::new();
@@ -811,18 +1027,26 @@ If no sources match, answer briefly and state no matching files/pages were found
         )
         .await?;
 
-    Ok(out.text)
+    Ok((
+        out.text,
+        AnsweredByDto {
+            kind: "local_model".to_string(),
+            name: "Local Ollama".to_string(),
+            model: local_model.to_string(),
+            key_source: None,
+        },
+    ))
 }
 
 fn format_no_llm_results_fallback(slots: &[CandidateSourceSlot]) -> String {
-    // format_no_llm_results_fallback() delivers Find/Web results cleanly when no local LLM is installed (§1.4, §6.2.5)
+    // format_no_llm_results_fallback() delivers Find/Web results cleanly when no local or cloud LLM is active
     // Called from: synthesize_on_local_model_or_fallback() in backend/src-tauri/src/orchestrator/engine.rs
     // Connects to: SourceCardList.tsx via inline [n] markers
     if slots.is_empty() {
-        return "No local LLM is currently running on 127.0.0.1, and no matching indexed sources were found. Add folders in Settings or start Ollama / select a local model in Model Manager.".to_string();
+        return "No AI model is currently active (local Ollama is offline and no Cloud LLM is enabled in the AI tab), and no matching sources were found.".to_string();
     }
     let mut lines = vec![
-        "Local LLM is offline — showing direct search matches (install or start a local model for AI synthesis):"
+        "No active LLM — showing direct search matches (enable a Cloud LLM in the **AI** tab or start local Ollama for AI synthesis):"
             .to_string(),
     ];
     for s in slots {
@@ -838,43 +1062,33 @@ fn format_no_llm_results_fallback(slots: &[CandidateSourceSlot]) -> String {
     lines.join("\n")
 }
 
-fn resolve_web_provider_config(state: &AppState) -> WebProviderConfig {
-    // resolve_web_provider_config() picks the active Web search provider from app_settings + Keychain/dev-.env
-    // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
-    // Connects to: key_store::load_secret() and WebProviderConfig in crates/lane-web/src/search.rs
-    let configured = get_setting_string(&state.pools, "web_provider")
+pub fn resolve_web_provider_config(state: &AppState) -> WebProviderConfig {
+    // resolve_web_provider_config() selects optional user-configured search APIs or defaults to free keyless DuckDuckGo search
+    // Called from: run_chat_turn() in engine.rs and test_web_search() in src-tauri/src/commands/settings.rs
+    // Connects to: key_store::load_secret() and crates/lane-web/src/search.rs
+    let pref = get_setting_string(&state.pools, "web_provider")
         .ok()
         .flatten()
         .unwrap_or_else(|| "auto".to_string());
 
-    match configured.as_str() {
+    match pref.as_str() {
+        "duckduckgo" => return WebProviderConfig::DuckDuckGoFree,
+        "wikipedia" => return WebProviderConfig::WikipediaKeyless,
         "brave" => {
             if let Some((key, _)) = load_secret("BRAVE_SEARCH_KEY") {
                 return WebProviderConfig::Brave { api_key: key };
             }
         }
         "searxng" => {
-            if let Ok(Some(url)) = get_setting_string(&state.pools, "searxng_base_url") {
-                if !url.trim().is_empty() {
-                    return WebProviderConfig::Searxng { base_url: url };
+            if let Ok(Some(base)) = get_setting_string(&state.pools, "searxng_base_url") {
+                if !base.trim().is_empty() {
+                    return WebProviderConfig::Searxng { base_url: base };
                 }
             }
         }
         "tavily" => {
             if let Some((key, _)) = load_secret("TAVILY_API_KEY") {
                 return WebProviderConfig::Tavily { api_key: key };
-            }
-        }
-        "gemini_grounding" => {
-            if let Some((key, _)) = load_secret("GEMINI_KEY") {
-                let model_id = get_setting_string(&state.pools, "gemini_model_id")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "gemini-2.5-flash".to_string());
-                return WebProviderConfig::GeminiGrounding {
-                    api_key: key,
-                    model_id,
-                };
             }
         }
         _ => {
@@ -884,27 +1098,13 @@ fn resolve_web_provider_config(state: &AppState) -> WebProviderConfig {
             if let Some((key, _)) = load_secret("TAVILY_API_KEY") {
                 return WebProviderConfig::Tavily { api_key: key };
             }
-            if let Some((key, _)) = load_secret("GEMINI_KEY") {
-                return WebProviderConfig::GeminiGrounding {
-                    api_key: key,
-                    model_id: "gemini-2.5-flash".to_string(),
-                };
+            if let Ok(Some(base)) = get_setting_string(&state.pools, "searxng_base_url") {
+                if !base.trim().is_empty() {
+                    return WebProviderConfig::Searxng { base_url: base };
+                }
             }
         }
     }
 
-    WebProviderConfig::WikipediaKeyless
-}
-
-fn web_provider_label(cfg: &WebProviderConfig) -> &'static str {
-    // web_provider_label() returns the human-readable destination hostname for QueryPreviewModal and egress badges
-    // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
-    // Connects to: ChatStreamEvent::{QueryPreview,EgressRecorded}
-    match cfg {
-        WebProviderConfig::Brave { .. } => "api.search.brave.com",
-        WebProviderConfig::Searxng { .. } => "configured SearxNG host",
-        WebProviderConfig::Tavily { .. } => "api.tavily.com",
-        WebProviderConfig::GeminiGrounding { .. } => "generativelanguage.googleapis.com",
-        WebProviderConfig::WikipediaKeyless => "en.wikipedia.org",
-    }
+    WebProviderConfig::DuckDuckGoFree
 }

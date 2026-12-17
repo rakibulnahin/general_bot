@@ -110,8 +110,15 @@ pub fn run_desktop_app() {
             commands::models::get_model_status,
             commands::models::list_model_catalog,
             commands::models::select_local_model,
+            commands::models::list_llm_providers,
+            commands::models::save_llm_provider,
+            commands::models::remove_llm_provider,
+            commands::models::set_active_summarizer,
+            commands::models::test_llm_provider,
+            commands::settings::get_web_provider_status,
             commands::settings::set_web_provider,
-            commands::settings::set_web_summarizer,
+            commands::settings::remove_web_key,
+            commands::settings::test_web_search,
             commands::settings::manage_mcp_servers,
             commands::settings::get_onboarding_state,
             commands::settings::complete_onboarding,
@@ -157,6 +164,7 @@ fn setup_app_state_and_background_tasks(app: &AppHandle) -> Result<(), Box<dyn s
 
     let _ = heal_interrupted_messages(&state.pools);
     let _ = purge_old_audit_events(&state.pools, 90);
+    commands::models::ensure_default_llm_providers_seeded(&state.pools);
     reconcile_global_denies_on_boot(&state);
     create_daily_snapshot_if_due(&state);
 

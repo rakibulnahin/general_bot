@@ -56,12 +56,22 @@ def verify_sqlite_schemas_triggers_and_scrub() -> None:
     # Called from: main() in backend/tests/verify_architecture_suite.py
     # Connects to: backend/crates/storage/src/migrations/{app,index}/001_init.sql
     app_sql = (BACKEND / "crates/storage/src/migrations/app/001_init.sql").read_text()
+    app_sql_v2 = (BACKEND / "crates/storage/src/migrations/app/002_llm_providers.sql").read_text()
     idx_sql = (BACKEND / "crates/storage/src/migrations/index/001_init.sql").read_text()
 
     app_conn = sqlite3.connect(":memory:")
     app_conn.execute("PRAGMA foreign_keys = ON;")
     app_conn.execute("PRAGMA secure_delete = ON;")
     app_conn.executescript(app_sql)
+    app_conn.execute(
+        "INSERT INTO egress_log (id, purpose, host, method, created_at) VALUES ('e1', 'gemini_summarize', 'generativelanguage.googleapis.com', 'POST', 1)"
+    )
+    app_conn.executescript(app_sql_v2)
+    migrated_purpose = app_conn.execute("SELECT purpose FROM egress_log WHERE id = 'e1'").fetchone()[0]
+    assert migrated_purpose == "cloud_llm", f"Expected migrated egress_log purpose 'cloud_llm', got {migrated_purpose}"
+    app_conn.execute(
+        "INSERT INTO llm_providers (id, name, kind, model_id, key_ref, created_at) VALUES ('p1', 'Gemini', 'gemini', 'gemini-3.5-flash-lite', 'GEMINI_KEY', 1)"
+    )
 
     idx_conn = sqlite3.connect(":memory:")
     idx_conn.execute("PRAGMA foreign_keys = ON;")

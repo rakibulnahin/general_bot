@@ -15,8 +15,11 @@ import type {
   ChatMemoriesDto,
   ChatStreamEvent,
   ChatSummary,
+  ConnectionTestDto,
   EgressEntry,
   IndexProgressSnapshot,
+  LlmProviderDto,
+  LlmProviderInput,
   McpServerRow,
   ModelCatalogEntry,
   ModelStatusDto,
@@ -28,7 +31,6 @@ import type {
   SearchScope,
   SourceCard,
   WatchedFolderStatus,
-  WebSummarizerMode,
   WindowMode,
 } from "../types/ipc";
 
@@ -103,21 +105,17 @@ export async function cancelActiveTurn(chatId: string): Promise<void> {
 
 export async function listChats(searchQuery?: string): Promise<ChatSummary[]> {
   // listChats() loads pinned and recent chats from app.db
-  // Called from: frontend/src/features/chat/{useChatStore,ChatSidebar}.tsx
+  // Called from: frontend/src/features/chat/useChatStore.ts
   // Connects to: backend/src-tauri/src/commands/chat.rs (list_chats)
   return invoke<ChatSummary[]>("list_chats", { searchQuery: searchQuery ?? null });
 }
 
-export async function createChat(
-  localModel?: string,
-  webSummarizer?: WebSummarizerMode
-): Promise<ChatDetail> {
+export async function createChat(localModel?: string): Promise<ChatDetail> {
   // createChat() creates a fresh persisted chat session in app.db
   // Called from: frontend/src/features/chat/useChatStore.ts
   // Connects to: backend/src-tauri/src/commands/chat.rs (create_chat)
   return invoke<ChatDetail>("create_chat", {
     localModel: localModel ?? null,
-    webSummarizer: webSummarizer ?? null,
   });
 }
 
@@ -130,14 +128,14 @@ export async function getChat(chatId: string): Promise<ChatDetail> {
 
 export async function togglePinChat(chatId: string, pinned: boolean): Promise<void> {
   // togglePinChat() stars/unstars a chat so it stays pinned across reboots
-  // Called from: frontend/src/features/chat/ChatSidebar.tsx
+  // Called from: frontend/src/features/window-shell/OrbCompanion.tsx
   // Connects to: backend/src-tauri/src/commands/chat.rs (toggle_pin_chat)
   await invoke<void>("toggle_pin_chat", { chatId, pinned });
 }
 
 export async function deleteChat(chatId: string): Promise<void> {
   // deleteChat() cascades deletion across messages, memories, rules, and audit logs
-  // Called from: frontend/src/features/chat/ChatSidebar.tsx
+  // Called from: frontend/src/features/window-shell/OrbCompanion.tsx
   // Connects to: backend/src-tauri/src/commands/chat.rs (delete_chat)
   await invoke<void>("delete_chat", { chatId });
 }
@@ -363,7 +361,7 @@ export async function setWebProvider(
   provider: string,
   keyOrUrl?: string
 ): Promise<ProviderStatusDto> {
-  // setWebProvider() configures Brave / SearxNG / Tavily / Gemini Grounding / Wikipedia
+  // setWebProvider() configures Auto / DuckDuckGo / Brave / SearxNG / Tavily / Wikipedia
   // Called from: frontend/src/features/{settings/SettingsModal,onboarding/OnboardingWizard}.tsx
   // Connects to: backend/src-tauri/src/commands/settings.rs (set_web_provider)
   return invoke<ProviderStatusDto>("set_web_provider", {
@@ -372,19 +370,64 @@ export async function setWebProvider(
   });
 }
 
-export async function setWebSummarizer(
-  mode: WebSummarizerMode,
-  geminiKeyInput?: string,
-  geminiModelId?: string
+export async function getWebProviderStatus(): Promise<ProviderStatusDto> {
+  // getWebProviderStatus() loads the web search provider choice plus masked Brave/Tavily key status
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (get_web_provider_status)
+  return invoke<ProviderStatusDto>("get_web_provider_status");
+}
+
+export async function removeWebKey(
+  provider: "brave" | "tavily"
 ): Promise<ProviderStatusDto> {
-  // setWebSummarizer() switches Web-lane summarization between Local LLM and Web-only Gemini
-  // Called from: frontend/src/features/{settings/SettingsModal,window-shell/TitleBar}.tsx
-  // Connects to: backend/src-tauri/src/commands/settings.rs (set_web_summarizer)
-  return invoke<ProviderStatusDto>("set_web_summarizer", {
-    mode,
-    geminiKeyInput: geminiKeyInput ?? null,
-    geminiModelId: geminiModelId ?? null,
-  });
+  // removeWebKey() deletes a stored Brave or Tavily API key from the OS Keychain
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (remove_web_key)
+  return invoke<ProviderStatusDto>("remove_web_key", { provider });
+}
+
+export async function testWebSearch(): Promise<ConnectionTestDto> {
+  // testWebSearch() runs a live probe query against the configured web search provider
+  // Called from: frontend/src/features/settings/SettingsModal.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (test_web_search)
+  return invoke<ConnectionTestDto>("test_web_search");
+}
+
+export async function listLlmProviders(): Promise<LlmProviderDto[]> {
+  // listLlmProviders() loads configured cloud LLM providers with masked keys only
+  // Called from: frontend/src/features/{models/CloudModelsPanel,window-shell/useAppStore}.ts
+  // Connects to: backend/src-tauri/src/commands/settings.rs (list_llm_providers)
+  return invoke<LlmProviderDto[]>("list_llm_providers");
+}
+
+export async function saveLlmProvider(
+  input: LlmProviderInput
+): Promise<LlmProviderDto[]> {
+  // saveLlmProvider() adds or edits a cloud LLM provider (API key is write-only, stored in Keychain)
+  // Called from: frontend/src/features/models/CloudModelsPanel.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (save_llm_provider)
+  return invoke<LlmProviderDto[]>("save_llm_provider", { input });
+}
+
+export async function removeLlmProvider(id: string): Promise<LlmProviderDto[]> {
+  // removeLlmProvider() deletes a cloud LLM provider and its stored key
+  // Called from: frontend/src/features/models/CloudModelsPanel.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (remove_llm_provider)
+  return invoke<LlmProviderDto[]>("remove_llm_provider", { id });
+}
+
+export async function setActiveSummarizer(choice: string): Promise<LlmProviderDto[]> {
+  // setActiveSummarizer() picks which model answers Web questions ("local" or a provider id)
+  // Called from: frontend/src/features/models/CloudModelsPanel.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (set_active_summarizer)
+  return invoke<LlmProviderDto[]>("set_active_summarizer", { choice });
+}
+
+export async function testLlmProvider(id: string): Promise<ConnectionTestDto> {
+  // testLlmProvider() checks whether a cloud provider (or "local" runtime) responds
+  // Called from: frontend/src/features/models/CloudModelsPanel.tsx
+  // Connects to: backend/src-tauri/src/commands/settings.rs (test_llm_provider)
+  return invoke<ConnectionTestDto>("test_llm_provider", { id });
 }
 
 export async function manageMcpServers(

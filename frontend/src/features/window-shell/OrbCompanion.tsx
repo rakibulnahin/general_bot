@@ -66,7 +66,7 @@ const NAV_TABS: Array<{
   { id: "find", label: "Files", title: "Instant Local File Search (No AI Needed)" },
   { id: "guardrails", label: "Rules", title: "Global & Per-Chat Folder Guardrails" },
   { id: "privacy", label: "Privacy", title: "Two-Lane Privacy & Outbound Egress Log" },
-  { id: "models", label: "AI", title: "Local LLM & Embedding Runtime" },
+  { id: "models", label: "AI", title: "Local & Cloud AI Models & API Keys" },
   { id: "settings", label: "Setup", title: "Watched Folders, Web Provider & Backup" },
 ];
 
@@ -78,7 +78,7 @@ export function OrbCompanion() {
     activeDrawer,
     activeLocalModel,
     localRuntimeOnline,
-    webSummarizer,
+    activeSummarizerLabel,
     setDrawer,
     syncWindowMode,
     quitApplication,
@@ -612,7 +612,7 @@ export function OrbCompanion() {
                 {localRuntimeOnline
                   ? `🔒 ${activeLocalModel}`
                   : "⚡ Instant File Find ready (Ollama offline)"}{" "}
-                • Web: {webSummarizer === "gemini" ? "Gemini" : "Local"}
+                • Web: {activeSummarizerLabel}
               </span>
             </button>
           </div>

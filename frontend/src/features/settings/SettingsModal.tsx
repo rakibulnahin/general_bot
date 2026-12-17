@@ -1,38 +1,40 @@
 // ============================================================================
 // FILE SUMMARY: Comprehensive Settings Panel (`SettingsModal.tsx`) managing:
 //   - Watched device folders + live indexing progress + pause/resume/reindex
-//   - Web search provider & OS Keychain keys (Brave / SearxNG / Tavily / Gemini)
-//   - Web-lane Summarizer (`Local` vs. `Gemini (Web-lane only)` + terms notice)
+//   - Web search provider (free DuckDuckGo default) & masked Brave / Tavily keys + test button
 //   - Web-lane MCP Servers (with explicit `stdio` Trust acknowledgement)
 //   - Accessibility Solid Window Chrome, Autostart on Login, Encrypted Backup,
 //     and Delete All Data (§8.2, §8.3, §9.4).
 // CONNECTIONS:
 //   - Rendered by: frontend/src/app/App.tsx when `activeDrawer === "settings"`.
 //   - Calls: manageWatchedFolders, getIndexStats, setIndexingPaused,
-//     setWebProvider, setWebSummarizer, manageMcpServers, setSolidWindowChrome,
+//     setWebProvider, getWebProviderStatus, removeWebKey, testWebSearch, manageMcpServers, setSolidWindowChrome,
 //     exportEncryptedBackup, deleteAllAppData, pickDirectoryDialog in tauriClient.ts.
 // ============================================================================
 
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { FolderPlus, Pause, Play, RefreshCw, Trash2, X } from "lucide-react";
+import { Cpu, FolderPlus, Loader2, Pause, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   deleteAllAppData,
   exportEncryptedBackup,
   getIndexStats,
+  getWebProviderStatus,
   manageMcpServers,
   manageWatchedFolders,
   pickDirectoryDialog,
+  removeWebKey,
   setIndexingPaused,
   setSolidWindowChrome,
   setWebProvider,
-  setWebSummarizer,
+  testWebSearch,
 } from "../../shared/lib/tauriClient";
 import type {
+  ConnectionTestDto,
   IndexProgressSnapshot,
   McpServerRow,
+  ProviderStatusDto,
   WatchedFolderStatus,
-  WebSummarizerMode,
 } from "../../shared/types/ipc";
 import { useAppStore } from "../window-shell/useAppStore";
 
@@ -40,13 +42,15 @@ export function SettingsModal() {
   // SettingsModal() provides unified controls for watched folders, Web providers, MCP, autostart, and backups
   // Called from: frontend/src/app/App.tsx
   // Connects to: backend/src-tauri/src/commands/{indexer,settings,window,backup}.rs
-  const { setDrawer, webSummarizer, setWebSummarizerLocalState } = useAppStore();
+  const { setDrawer } = useAppStore();
 
   const [folders, setFolders] = useState<WatchedFolderStatus[]>([]);
   const [idxStats, setIdxStats] = useState<IndexProgressSnapshot | null>(null);
   const [provider, setProvider] = useState("auto");
   const [providerKeyOrUrl, setProviderKeyOrUrl] = useState("");
-  const [geminiKey, setGeminiKey] = useState("");
+  const [webStatus, setWebStatus] = useState<ProviderStatusDto | null>(null);
+  const [webTest, setWebTest] = useState<ConnectionTestDto | null>(null);
+  const [webTesting, setWebTesting] = useState(false);
   const [mcpList, setMcpList] = useState<McpServerRow[]>([]);
   const [mcpName, setMcpName] = useState("");
   const [mcpTransport, setMcpTransport] = useState<"http" | "stdio">("http");
@@ -57,14 +61,17 @@ export function SettingsModal() {
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   async function refreshSettings(): Promise<void> {
-    // refreshSettings() loads watched folders, index stats, Web-lane MCP servers, and OS autostart state
+    // refreshSettings() loads watched folders, index stats, Web-lane MCP servers, web provider status, and OS autostart state
     // Called from: useEffect and folder/MCP mutation handlers in SettingsModal
-    // Connects to: manageWatchedFolders, getIndexStats, manageMcpServers, and plugin-autostart
-    const [wf, st, mcps] = await Promise.all([
+    // Connects to: manageWatchedFolders, getIndexStats, manageMcpServers, getWebProviderStatus, and plugin-autostart
+    const [wf, st, mcps, ws] = await Promise.all([
       manageWatchedFolders("list"),
       getIndexStats(),
       manageMcpServers("list"),
+      getWebProviderStatus(),
     ]);
+    setWebStatus(ws);
+    setProvider(ws.webProvider);
     setFolders(wf);
     setIdxStats(st);
     setMcpList(mcps);
@@ -94,23 +101,31 @@ export function SettingsModal() {
     // handleSaveWebConfig() stores Web provider credentials in OS Keychain without exposing raw keys
     // Called from: [Save Web Provider] button in SettingsModal
     // Connects to: setWebProvider() -> backend/src-tauri/src/commands/settings.rs
-    await setWebProvider(provider, providerKeyOrUrl.trim() || undefined);
+    setWebStatus(await setWebProvider(provider, providerKeyOrUrl.trim() || undefined));
     setProviderKeyOrUrl("");
-    setStatusNote("Saved Web search provider configuration to OS Keychain.");
+    setStatusNote("Saved Web search provider configuration.");
   }
 
-  async function handleSummarizerSwitch(mode: WebSummarizerMode): Promise<void> {
-    // handleSummarizerSwitch() switches Web-lane summarization between Local LLM and Web-only Gemini
-    // Called from: Local / Gemini buttons in SettingsModal
-    // Connects to: setWebSummarizer() -> backend/src-tauri/src/commands/settings.rs
-    await setWebSummarizer(mode, geminiKey.trim() || undefined);
-    setGeminiKey("");
-    setWebSummarizerLocalState(mode);
-    setStatusNote(
-      mode === "gemini"
-        ? "Gemini enabled for Web lane ONLY (local files & chat history never sent)."
-        : "Switched Web summarizer to 100% Local model."
-    );
+  async function handleRemoveWebKey(which: "brave" | "tavily"): Promise<void> {
+    // handleRemoveWebKey() deletes a stored Brave/Tavily key from the OS Keychain
+    // Called from: [Remove] button next to a masked key in SettingsModal
+    // Connects to: removeWebKey() -> backend/src-tauri/src/commands/settings.rs
+    setWebStatus(await removeWebKey(which));
+  }
+
+  async function handleTestWeb(): Promise<void> {
+    // handleTestWeb() runs a live web search probe and shows ok/latency/message inline
+    // Called from: [Test web search] button in SettingsModal
+    // Connects to: testWebSearch() -> backend/src-tauri/src/commands/settings.rs
+    setWebTesting(true);
+    setWebTest(null);
+    try {
+      setWebTest(await testWebSearch());
+    } catch (err) {
+      setWebTest({ ok: false, latencyMs: 0, message: String(err) });
+    } finally {
+      setWebTesting(false);
+    }
   }
 
   async function handleAddMcp(): Promise<void> {
@@ -215,75 +230,134 @@ export function SettingsModal() {
         </ul>
       </div>
 
-      {/* 2. Web Lane Search & Summarizer */}
+      {/* AI Models & API Keys Shortcut */}
+      <button
+        type="button"
+        onClick={() => setDrawer("models")}
+        className="flex w-full items-center justify-between rounded-lg border border-sky-500/35 bg-sky-950/35 px-3 py-2 text-left text-xs font-medium text-sky-200 transition hover:border-sky-400/60 hover:bg-sky-900/40"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <Cpu className="h-3.5 w-3.5 text-sky-400" />
+          <span>Manage AI Models &amp; API Keys in the AI tab →</span>
+        </span>
+      </button>
+
+      {/* 2. Web Lane Search Provider */}
       <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs space-y-2">
-        <div className="font-semibold text-slate-200">Web Lane Search Provider</div>
-        <div className="flex gap-1.5">
+        <div className="font-semibold text-slate-200">Web Search Provider</div>
+        <div className="flex items-center gap-1.5 rounded border border-emerald-700/40 bg-emerald-950/30 px-2 py-1 text-[10.5px] text-emerald-200">
+          <Sparkles className="h-3 w-3 shrink-0 text-emerald-400" />
+          <span>
+            ✨ Free Web Search (DuckDuckGo + Wikipedia) works out of the box with no API key.
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
           <select
             value={provider}
             onChange={(e) => setProvider(e.target.value)}
-            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+            className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
           >
-            <option value="auto">Auto (Keychain / Wikipedia)</option>
-            <option value="brave">Brave Search API</option>
+            <option value="auto">Auto — Free Web Search, or Keychain API if added</option>
+            <option value="duckduckgo">Free DuckDuckGo Web Search (No API Key)</option>
+            <option value="brave">Brave Search API (Optional Key)</option>
+            <option value="tavily">Tavily Search API (Optional Key)</option>
             <option value="searxng">Self-Hosted SearxNG URL</option>
-            <option value="tavily">Tavily API</option>
-            <option value="gemini_grounding">Gemini Google Grounding</option>
+            <option value="wikipedia">Wikipedia Encyclopedia Only (No Key)</option>
           </select>
-          <input
-            type="password"
-            value={providerKeyOrUrl}
-            onChange={(e) => setProviderKeyOrUrl(e.target.value)}
-            placeholder={provider === "searxng" ? "https://searx.example" : "API key (Keychain)"}
-            className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
-          />
           <button
             type="button"
             onClick={() => void handleSaveWebConfig()}
-            className="rounded bg-sky-600 px-2.5 py-1 text-xs text-white"
+            className="rounded bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-500"
           >
             Save
           </button>
         </div>
 
-        <div className="pt-1 border-t border-slate-800 space-y-1.5">
-          <div className="font-semibold text-slate-200">
-            Web Lane Summarizer (Local Files Never Sent)
-          </div>
+        {(provider === "brave" || provider === "tavily" || provider === "searxng") && (
           <input
-            type="password"
-            value={geminiKey}
-            onChange={(e) => setGeminiKey(e.target.value)}
-            placeholder="Optional GEMINI_KEY to save in OS Keychain (dev uses .env fallback)"
+            type={provider === "searxng" ? "text" : "password"}
+            value={providerKeyOrUrl}
+            onChange={(e) => setProviderKeyOrUrl(e.target.value)}
+            placeholder={
+              provider === "searxng"
+                ? (webStatus?.searxngBaseUrl ?? "https://searx.example")
+                : `Paste ${provider === "brave" ? "Brave" : "Tavily"} API key (stored in OS Keychain)`
+            }
             className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
           />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => void handleSummarizerSwitch("local")}
-              className={`rounded px-2.5 py-1 text-xs ${
-                webSummarizer === "local"
-                  ? "bg-emerald-600 text-white"
-                  : "bg-slate-800 text-slate-300"
-              }`}
-            >
-              🔒 Local Model (Default)
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleSummarizerSwitch("gemini")}
-              className={`rounded px-2.5 py-1 text-xs ${
-                webSummarizer === "gemini"
-                  ? "bg-sky-600 text-white"
-                  : "bg-slate-800 text-slate-300"
-              }`}
-            >
-              ☁️ Gemini (Web Lane Only)
-            </button>
+        )}
+
+        {(webStatus?.braveKey.hasKey || provider === "brave") && (
+          <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1 text-[11px] text-slate-300">
+            <span>
+              Brave Key:{" "}
+              <code className="font-mono text-sky-300">
+                {webStatus?.braveKey.masked ?? "No key saved"}
+              </code>
+              {webStatus?.braveKey.hasKey && (
+                <span className="ml-1 text-[10px] text-slate-400">
+                  ({webStatus.braveKey.source})
+                </span>
+              )}
+            </span>
+            {webStatus?.braveKey.hasKey && (
+              <button
+                type="button"
+                onClick={() => void handleRemoveWebKey("brave")}
+                className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-rose-950 hover:text-rose-200"
+              >
+                <Trash2 className="h-2.5 w-2.5" /> Remove Key
+              </button>
+            )}
           </div>
-          <p className="text-[10px] text-slate-400">
-            Disclosure: When Gemini Web Summarizer is active, only your typed Web question and public web excerpts are sent to Google under your API key tier&apos;s terms—never your files, paths, or chat history.
-          </p>
+        )}
+
+        {(webStatus?.tavilyKey.hasKey || provider === "tavily") && (
+          <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1 text-[11px] text-slate-300">
+            <span>
+              Tavily Key:{" "}
+              <code className="font-mono text-sky-300">
+                {webStatus?.tavilyKey.masked ?? "No key saved"}
+              </code>
+              {webStatus?.tavilyKey.hasKey && (
+                <span className="ml-1 text-[10px] text-slate-400">
+                  ({webStatus.tavilyKey.source})
+                </span>
+              )}
+            </span>
+            {webStatus?.tavilyKey.hasKey && (
+              <button
+                type="button"
+                onClick={() => void handleRemoveWebKey("tavily")}
+                className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-rose-950 hover:text-rose-200"
+              >
+                <Trash2 className="h-2.5 w-2.5" /> Remove Key
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={webTesting}
+            onClick={() => void handleTestWeb()}
+            className="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50"
+          >
+            {webTesting && <Loader2 className="h-3 w-3 animate-spin" />}
+            <span>Test Web Search</span>
+          </button>
+          {webTest && (
+            <span
+              className={`rounded px-2 py-0.5 text-[11px] ${
+                webTest.ok
+                  ? "bg-emerald-950/70 text-emerald-300"
+                  : "bg-rose-950/70 text-rose-300"
+              }`}
+            >
+              {webTest.ok ? "✓" : "✕"} {webTest.latencyMs}ms · {webTest.message}
+            </span>
+          )}
         </div>
       </div>
 

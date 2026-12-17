@@ -46,7 +46,7 @@ export function SourceCardList({ sources }: SourceCardListProps) {
 
   return (
     <div
-      className="mt-2 space-y-1.5 rounded-lg border border-slate-700/70 bg-slate-900/75 p-2"
+      className="mt-2 select-text space-y-1.5 rounded-lg border border-slate-700/70 bg-slate-900/75 p-2"
       aria-label="Cited sources"
     >
       <div className="text-[11px] font-medium text-slate-400">

@@ -20,14 +20,13 @@ import {
   EXPECTED_IPC_API_VERSION,
   fetchAppInfo,
   getOnboardingState,
-  getPrivacyStatus,
 } from "../shared/lib/tauriClient";
 
 export function App() {
   // App() bootstraps IPC version checks, onboarding state, saved chats, and mounts the floating Orb UI
   // Called from: React root render in frontend/src/app/main.tsx
   // Connects to: OrbCompanion, OnboardingWizard, PermissionModal, and QueryPreviewModal
-  const { refreshModelHealth, setWebSummarizerLocalState, syncWindowMode } =
+  const { refreshModelHealth, refreshSummarizerLabel, syncWindowMode } =
     useAppStore();
   const initializeChats = useChatStore((s) => s.initializeChats);
 
@@ -62,17 +61,14 @@ export function App() {
           await syncWindowMode("modal");
         }
 
-        const priv = await getPrivacyStatus();
-        setWebSummarizerLocalState(priv.webSummarizer);
-
-        await Promise.all([initializeChats(), refreshModelHealth()]);
+        await Promise.all([initializeChats(), refreshModelHealth(), refreshSummarizerLabel()]);
       } catch (err) {
         setBootError(`Waiting for Tauri desktop backend: ${String(err)}`);
       }
     }
 
     void bootstrapDesktop();
-  }, [initializeChats, refreshModelHealth, setWebSummarizerLocalState, syncWindowMode]);
+  }, [initializeChats, refreshModelHealth, refreshSummarizerLabel, syncWindowMode]);
 
   if (bootError) {
     return (

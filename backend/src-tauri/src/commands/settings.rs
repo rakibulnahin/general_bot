@@ -1,21 +1,31 @@
 // ============================================================================
-// FILE SUMMARY: Web Provider, Web Summarizer (Local vs. Web-only Gemini),
-// Web-lane MCP Server management, and First-Run Onboarding IPC commands (§7.2).
+// FILE SUMMARY: Web Search Provider Configuration (Free keyless DuckDuckGo /
+// Wikipedia default + optional Brave, Tavily, and SearxNG with middle-masked
+// key management & live search test), Web-lane MCP Server management, and
+// First-Run Onboarding IPC commands (§7.2).
 // CONNECTIONS:
 //   - Invoked by: frontend/src/features/settings/SettingsModal.tsx and
 //     frontend/src/features/onboarding/OnboardingWizard.tsx.
-//   - Calls: src-tauri/src/key_store.rs, crates/lane-local/src/path_policy.rs,
+//   - Calls: src-tauri/src/key_store.rs, src-tauri/src/orchestrator/engine.rs,
+//     crates/lane-web/src/search.rs, crates/lane-local/src/path_policy.rs,
 //     and crates/storage/src/repo/{settings_repo,rules_repo}.rs.
 // ============================================================================
 
+use crate::commands::models::ConnectionTestDto;
 use crate::error::AppError;
-use crate::key_store::{get_key_status, save_secret_to_keychain, KeyStatusDto};
+use crate::key_store::{
+    delete_secret_from_keychain, get_key_status, save_secret_to_keychain, KeyStatusDto,
+};
+use crate::orchestrator::engine::resolve_web_provider_config;
 use crate::state::AppState;
 use chrono::Utc;
 use lane_local::path_policy::{
     expand_and_normalize_path, refresh_rule_cache, suggested_sensitive_default_denies,
 };
+use lane_web::search::execute_web_search;
+use privacy_types::{UserQuery, WebQuery};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use storage::repo::rules_repo::upsert_path_rule;
 use storage::repo::settings_repo::{
     get_setting_string, list_mcp_servers, remove_mcp_server, set_setting_string, upsert_mcp_server,
@@ -29,9 +39,6 @@ use uuid::Uuid;
 pub struct ProviderStatusDto {
     pub web_provider: String,
     pub searxng_base_url: Option<String>,
-    pub web_summarizer: String,
-    pub gemini_model_id: String,
-    pub gemini_key: KeyStatusDto,
     pub brave_key: KeyStatusDto,
     pub tavily_key: KeyStatusDto,
 }
@@ -56,30 +63,39 @@ pub struct McpConfigInput {
 }
 
 #[tauri::command]
+pub fn get_web_provider_status(state: State<'_, AppState>) -> Result<ProviderStatusDto, AppError> {
+    // get_web_provider_status() returns active web search mode and middle-masked optional search API keys
+    // Called from: frontend/src/features/settings/SettingsModal.tsx
+    // Connects to: current_provider_status() in commands/settings.rs
+    current_provider_status(&state)
+}
+
+#[tauri::command]
 pub fn set_web_provider(
     state: State<'_, AppState>,
-    provider: String, // "auto" | "brave" | "searxng" | "tavily" | "gemini_grounding" | "wikipedia"
+    provider: String, // "auto" | "duckduckgo" | "brave" | "searxng" | "tavily" | "wikipedia"
     key_or_url: Option<String>,
 ) -> Result<ProviderStatusDto, AppError> {
-    // set_web_provider() saves the chosen Web search backend and stores any API key inside OS Keychain
+    // set_web_provider() saves the chosen Web search backend and stores any optional API key in OS Keychain
     // Called from: frontend/src/features/{settings/SettingsModal,onboarding/OnboardingWizard}.tsx
     // Connects to: key_store::save_secret_to_keychain(), EgressClient::set_searxng_origin(), and app_settings
-    set_setting_string(&state.pools, "web_provider", &provider)?;
+    set_setting_string(&state.pools, "web_provider", provider.trim())?;
 
     if let Some(val) = key_or_url {
-        match provider.as_str() {
-            "brave" => {
-                save_secret_to_keychain("BRAVE_SEARCH_KEY", &val).map_err(AppError::Internal)?;
+        let trimmed = val.trim();
+        match provider.trim() {
+            "brave" if !trimmed.is_empty() => {
+                save_secret_to_keychain("BRAVE_SEARCH_KEY", trimmed).map_err(AppError::Internal)?;
             }
-            "tavily" => {
-                save_secret_to_keychain("TAVILY_API_KEY", &val).map_err(AppError::Internal)?;
+            "tavily" if !trimmed.is_empty() => {
+                save_secret_to_keychain("TAVILY_API_KEY", trimmed).map_err(AppError::Internal)?;
             }
             "searxng" => {
-                set_setting_string(&state.pools, "searxng_base_url", val.trim())?;
-                let opt = if val.trim().is_empty() {
+                set_setting_string(&state.pools, "searxng_base_url", trimmed)?;
+                let opt = if trimmed.is_empty() {
                     None
                 } else {
-                    Some(val.trim().to_string())
+                    Some(trimmed.to_string())
                 };
                 state.egress.set_searxng_origin(opt);
             }
@@ -91,43 +107,72 @@ pub fn set_web_provider(
 }
 
 #[tauri::command]
-pub fn set_web_summarizer(
+pub fn remove_web_key(
     state: State<'_, AppState>,
-    mode: String, // "local" | "gemini"
-    gemini_key_input: Option<String>,
-    gemini_model_id: Option<String>,
+    provider: String, // "brave" | "tavily"
 ) -> Result<ProviderStatusDto, AppError> {
-    // set_web_summarizer() toggles Web-lane summarization between Local LLM and Web-only Gemini
-    // Called from: frontend/src/features/settings/SettingsModal.tsx and TitleBar.tsx
-    // Connects to: key_store::save_secret_to_keychain("GEMINI_KEY") and app_settings
-    if mode != "local" && mode != "gemini" {
-        return Err(AppError::Validation("mode must be 'local' or 'gemini'".to_string()));
-    }
-    set_setting_string(&state.pools, "web_summarizer", &mode)?;
-    if let Some(key) = gemini_key_input {
-        if !key.trim().is_empty() {
-            save_secret_to_keychain("GEMINI_KEY", &key).map_err(AppError::Internal)?;
+    // remove_web_key() removes a stored Brave or Tavily search API key from OS Keychain
+    // Called from: frontend/src/features/settings/SettingsModal.tsx
+    // Connects to: key_store::delete_secret_from_keychain()
+    match provider.trim() {
+        "brave" => delete_secret_from_keychain("BRAVE_SEARCH_KEY"),
+        "tavily" => delete_secret_from_keychain("TAVILY_API_KEY"),
+        _ => {
+            return Err(AppError::Validation(
+                "provider must be 'brave' or 'tavily'".to_string(),
+            ))
         }
-    }
-    if let Some(mid) = gemini_model_id.filter(|s| !s.trim().is_empty()) {
-        set_setting_string(&state.pools, "gemini_model_id", mid.trim())?;
     }
     current_provider_status(&state)
 }
 
+#[tauri::command]
+pub async fn test_web_search(state: State<'_, AppState>) -> Result<ConnectionTestDto, AppError> {
+    // test_web_search() runs a harmless live probe against the active Web search provider and reports hit count & latency
+    // Called from: frontend/src/features/settings/SettingsModal.tsx
+    // Connects to: resolve_web_provider_config() in engine.rs and execute_web_search() in lane-web
+    let t0 = Instant::now();
+    let cfg = resolve_web_provider_config(&state);
+    let label = cfg.display_name();
+    let uq = UserQuery::from_typed_input("Sydney Australia")?;
+    let wq = WebQuery::from_user_query(&uq)?;
+
+    match execute_web_search(&state.egress, None, &cfg, &wq).await {
+        Ok(hits) => {
+            let latency_ms = t0.elapsed().as_millis() as u64;
+            if hits.is_empty() {
+                Ok(ConnectionTestDto {
+                    ok: false,
+                    latency_ms,
+                    message: format!("{label} responded in {latency_ms}ms, but returned 0 results."),
+                })
+            } else {
+                Ok(ConnectionTestDto {
+                    ok: true,
+                    latency_ms,
+                    message: format!(
+                        "{label} is working — returned {} results in {latency_ms}ms.",
+                        hits.len()
+                    ),
+                })
+            }
+        }
+        Err(err) => Ok(ConnectionTestDto {
+            ok: false,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            message: format!("{label} error: {err}"),
+        }),
+    }
+}
+
 fn current_provider_status(state: &AppState) -> Result<ProviderStatusDto, AppError> {
-    // current_provider_status() snapshots current Web search & summarizer configuration without exposing secrets
-    // Called from: set_web_provider() and set_web_summarizer() in commands/settings.rs
+    // current_provider_status() snapshots current Web search configuration with middle-masked key previews
+    // Called from: get_web_provider_status, set_web_provider, and remove_web_key in commands/settings.rs
     // Connects to: ProviderStatusDto in frontend/src/shared/types/ipc.ts
     Ok(ProviderStatusDto {
         web_provider: get_setting_string(&state.pools, "web_provider")?
             .unwrap_or_else(|| "auto".to_string()),
         searxng_base_url: get_setting_string(&state.pools, "searxng_base_url")?,
-        web_summarizer: get_setting_string(&state.pools, "web_summarizer")?
-            .unwrap_or_else(|| "local".to_string()),
-        gemini_model_id: get_setting_string(&state.pools, "gemini_model_id")?
-            .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
-        gemini_key: get_key_status("GEMINI_KEY"),
         brave_key: get_key_status("BRAVE_SEARCH_KEY"),
         tavily_key: get_key_status("TAVILY_API_KEY"),
     })
@@ -145,7 +190,8 @@ pub fn manage_mcp_servers(
     // Connects to: storage::repo::settings_repo::{list_mcp_servers,upsert_mcp_server,remove_mcp_server}
     match action.as_str() {
         "upsert" => {
-            let cfg = config.ok_or_else(|| AppError::Validation("Missing MCP config".to_string()))?;
+            let cfg = config
+                .ok_or_else(|| AppError::Validation("Missing MCP config".to_string()))?;
             if cfg.transport == "stdio" && !cfg.trust_acknowledged {
                 return Err(AppError::Blocked(
                     "stdio MCP servers require explicit user trust acknowledgement".to_string(),
