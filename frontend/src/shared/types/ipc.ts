@@ -195,9 +195,49 @@ export interface ModelCatalogEntry {
   displayName: string;
   parameterSize: string;
   minRamGb: number;
+  approxDownloadGb: number;
   contextTokens: number;
   license: string;
   recommendedForDevice: boolean;
+}
+
+export interface InstalledLocalModel {
+  modelId: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  parameterSize: string;
+  quantization: string;
+  isLoaded: boolean;
+}
+
+export interface OllamaSetupProgressEvent {
+  stage:
+    | "downloading_ollama"
+    | "extracting_ollama"
+    | "starting_daemon"
+    | "pulling_model"
+    | "ready"
+    | "error";
+  message: string;
+  completedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface RuntimeControlSnapshotDto {
+  setupCompleted: boolean;
+  detectionState: "not_installed" | "installed_stopped" | "running";
+  installSource: "none" | "app_managed" | "system_existing";
+  binaryPath: string | null;
+  globalLocalAiActive: boolean;
+  globalCloudAiActive: boolean;
+  activeLocalModel: string;
+  activeModelLoaded: boolean;
+  activeCloudProviderId: string | null;
+  activeCloudLabel: string;
+  installedModels: InstalledLocalModel[];
+  catalog: ModelCatalogEntry[];
+  systemRamGb: number;
 }
 
 export interface ProviderStatusDto {

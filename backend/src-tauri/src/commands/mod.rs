@@ -4,7 +4,7 @@
 // CONNECTIONS:
 //   - Registered in: backend/src-tauri/src/lib.rs (`tauri::generate_handler!`).
 //   - Submodules: backup, chat, feedback, indexer, memory_audit, models,
-//     permissions, privacy, settings, window.
+//     ollama_setup, permissions, privacy, settings, window.
 // ============================================================================
 
 pub mod backup;
@@ -13,6 +13,7 @@ pub mod feedback;
 pub mod indexer;
 pub mod memory_audit;
 pub mod models;
+pub mod ollama_setup;
 pub mod permissions;
 pub mod privacy;
 pub mod settings;

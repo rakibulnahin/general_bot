@@ -6,7 +6,9 @@
 //   - Accessibility Solid Window Chrome, Autostart on Login, Encrypted Backup,
 //     and Delete All Data (§8.2, §8.3, §9.4).
 // CONNECTIONS:
-//   - Rendered by: frontend/src/app/App.tsx when `activeDrawer === "settings"`.
+//   - Rendered by: frontend/src/features/window-shell/OrbCompanion.tsx when `activeDrawer === "settings"`.
+//   - Renders: frontend/src/features/ollama-setup/OllamaSetupGate.tsx when local setup is incomplete.
+//   - Reads: frontend/src/features/ollama-setup/useRuntimeStore.ts.
 //   - Calls: manageWatchedFolders, getIndexStats, setIndexingPaused,
 //     setWebProvider, getWebProviderStatus, removeWebKey, testWebSearch, manageMcpServers, setSolidWindowChrome,
 //     exportEncryptedBackup, deleteAllAppData, pickDirectoryDialog in tauriClient.ts.
@@ -36,6 +38,8 @@ import type {
   ProviderStatusDto,
   WatchedFolderStatus,
 } from "../../shared/types/ipc";
+import { OllamaSetupGate } from "../ollama-setup/OllamaSetupGate";
+import { useRuntimeStore } from "../ollama-setup/useRuntimeStore";
 import { useAppStore } from "../window-shell/useAppStore";
 
 export function SettingsModal() {
@@ -43,6 +47,7 @@ export function SettingsModal() {
   // Called from: frontend/src/app/App.tsx
   // Connects to: backend/src-tauri/src/commands/{indexer,settings,window,backup}.rs
   const { setDrawer } = useAppStore();
+  const { snapshot, refreshSnapshot } = useRuntimeStore();
 
   const [folders, setFolders] = useState<WatchedFolderStatus[]>([]);
   const [idxStats, setIdxStats] = useState<IndexProgressSnapshot | null>(null);
@@ -65,15 +70,17 @@ export function SettingsModal() {
     // Called from: useEffect and folder/MCP mutation handlers in SettingsModal
     // Connects to: manageWatchedFolders, getIndexStats, manageMcpServers, getWebProviderStatus, and plugin-autostart
     const [wf, st, mcps, ws] = await Promise.all([
-      manageWatchedFolders("list"),
-      getIndexStats(),
+      manageWatchedFolders("list").catch(() => []),
+      getIndexStats().catch(() => null),
       manageMcpServers("list"),
       getWebProviderStatus(),
     ]);
     setWebStatus(ws);
     setProvider(ws.webProvider);
     setFolders(wf);
-    setIdxStats(st);
+    if (st) {
+      setIdxStats(st);
+    }
     setMcpList(mcps);
     try {
       setAutostartOn(await isEnabled());
@@ -83,6 +90,9 @@ export function SettingsModal() {
   }
 
   useEffect(() => {
+    if (!snapshot) {
+      void refreshSnapshot();
+    }
     void refreshSettings();
   }, []);
 
@@ -172,62 +182,73 @@ export function SettingsModal() {
           <span className="font-semibold text-slate-200">
             Watched Device Folders ({idxStats?.totalChunks ?? 0} chunks)
           </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={async () => {
-                if (idxStats) {
-                  setIdxStats(await setIndexingPaused(!idxStats.paused));
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200"
-            >
-              {idxStats?.paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-              {idxStats?.paused ? "Resume" : "Pause"}
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                await manageWatchedFolders("reindex");
-                setIdxStats(await getIndexStats());
-              }}
-              title="Reconcile & Re-index"
-              className="rounded bg-slate-800 p-1 text-slate-200"
-            >
-              <RefreshCw className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleAddWatchedFolder()}
-              className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] text-white"
-            >
-              <FolderPlus className="h-3 w-3" /> Add
-            </button>
-          </div>
-        </div>
-
-        <ul className="space-y-1">
-          {folders.map((f) => (
-            <li
-              key={f.id}
-              className="flex items-center justify-between gap-2 rounded bg-slate-900 px-2 py-1 text-[11px]"
-            >
-              <span className="truncate font-mono text-slate-300">
-                {f.path} ({f.indexedFileCount} files • {f.availability})
-              </span>
+          {(!snapshot || snapshot.setupCompleted) && (
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={async () => {
-                  setFolders(await manageWatchedFolders("remove", f.path));
+                  if (idxStats) {
+                    setIdxStats(await setIndexingPaused(!idxStats.paused));
+                  }
                 }}
-                aria-label="Remove watched folder"
-                className="text-slate-400 hover:text-rose-300"
+                className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200"
               >
-                <Trash2 className="h-3 w-3" />
+                {idxStats?.paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                {idxStats?.paused ? "Resume" : "Pause"}
               </button>
-            </li>
-          ))}
-        </ul>
+              <button
+                type="button"
+                onClick={async () => {
+                  await manageWatchedFolders("reindex");
+                  setIdxStats(await getIndexStats());
+                }}
+                title="Reconcile & Re-index"
+                className="rounded bg-slate-800 p-1 text-slate-200"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAddWatchedFolder()}
+                className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] text-white"
+              >
+                <FolderPlus className="h-3 w-3" /> Add
+              </button>
+            </div>
+          )}
+        </div>
+
+        {snapshot && !snapshot.setupCompleted ? (
+          <OllamaSetupGate
+            compact
+            onReady={() => {
+              void refreshSettings();
+            }}
+          />
+        ) : (
+          <ul className="space-y-1">
+            {folders.map((f) => (
+              <li
+                key={f.id}
+                className="flex items-center justify-between gap-2 rounded bg-slate-900 px-2 py-1 text-[11px]"
+              >
+                <span className="truncate font-mono text-slate-300">
+                  {f.path} ({f.indexedFileCount} files • {f.availability})
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setFolders(await manageWatchedFolders("remove", f.path));
+                  }}
+                  aria-label="Remove watched folder"
+                  className="text-slate-400 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
 
       {/* AI Models & API Keys Shortcut */}
@@ -476,7 +497,7 @@ export function SettingsModal() {
             onClick={async () => {
               await deleteAllAppData();
               setStatusNote("All chats, memories, rules, and index data wiped.");
-              await refreshSettings();
+              await Promise.all([refreshSettings(), refreshSnapshot()]);
             }}
             className="rounded bg-rose-900/70 px-3 py-1.5 text-xs text-rose-100 hover:bg-rose-800"
           >

@@ -4,12 +4,13 @@
 // `Enter`-to-send (`Shift+Enter` newline), and active generation `Stop` button.
 // CONNECTIONS:
 //   - Rendered by: frontend/src/features/window-shell/OrbCompanion.tsx.
-//   - Calls: useAppStore (`scope`, `setScope`, `composerPrefill`,
+//   - Reads: frontend/src/features/ollama-setup/useRuntimeStore.ts.
+//   - Calls: useAppStore (`scope`, `setScope`, `setDrawer`, `composerPrefill`,
 //     `setComposerPrefill`), useChatStore (`sendUserPrompt`), and
 //     cancelActiveTurn() in frontend/src/shared/lib/tauriClient.ts.
 // ============================================================================
 
-import { ArrowUp, Globe, HardDrive, Sparkles, Square } from "lucide-react";
+import { ArrowUp, Globe, HardDrive, Lock, Sparkles, Square } from "lucide-react";
 import {
   useEffect,
   useRef,
@@ -19,6 +20,7 @@ import {
 } from "react";
 import { cancelActiveTurn } from "../../shared/lib/tauriClient";
 import type { SearchScope } from "../../shared/types/ipc";
+import { useRuntimeStore } from "../ollama-setup/useRuntimeStore";
 import { useAppStore } from "../window-shell/useAppStore";
 import { useChatStore } from "./useChatStore";
 
@@ -38,7 +40,9 @@ export function Composer() {
   // Connects to: useChatStore.sendUserPrompt(), useAppStore.composerPrefill, and cancelActiveTurn()
   const [text, setText] = useState("");
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const { scope, setScope, composerPrefill, setComposerPrefill } = useAppStore();
+  const { scope, setScope, setDrawer, composerPrefill, setComposerPrefill } =
+    useAppStore();
+  const snapshot = useRuntimeStore((s) => s.snapshot);
   const { activeChatId, isStreaming, sendUserPrompt } = useChatStore();
 
   useEffect(() => {
@@ -117,6 +121,24 @@ export function Composer() {
           {activeScopeMeta.hint}
         </span>
       </div>
+
+      {scope === "device" && snapshot && !snapshot.setupCompleted && (
+        <button
+          type="button"
+          onClick={() => setDrawer("models")}
+          className="mb-2 flex w-full items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-950/65 px-3 py-1.5 text-left text-[11px] font-medium text-amber-200 transition hover:border-amber-300/60 hover:bg-amber-900/60"
+        >
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Lock className="h-3 w-3 shrink-0 text-amber-300" />
+            <span className="truncate">
+              🔒 Complete 1-Click Ollama Setup to use My Files
+            </span>
+          </span>
+          <span className="shrink-0 text-[10px] font-semibold text-amber-300 underline">
+            Open Setup →
+          </span>
+        </button>
+      )}
 
       <form
         onSubmit={(e) => void handleSubmit(e)}

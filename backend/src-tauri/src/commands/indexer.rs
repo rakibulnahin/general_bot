@@ -41,6 +41,12 @@ pub async fn search_files(
     // search_files() syncs brand-new downloads, then runs standalone No-LLM "Find Mode" (§1.1 Job 1, §6.6)
     // Called from: frontend/src/features/search-citations/FindModePanel.tsx
     // Connects to: sync_recent_top_level_changes(), hybrid_search_local(), and AppState.find_mode_sources
+    if !state.ollama_runtime.is_local_setup_completed() {
+        return Err(AppError::Blocked(
+            "LOCAL_SETUP_REQUIRED: Set up or connect Ollama in the AI tab before using local filesystem search."
+                .to_string(),
+        ));
+    }
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -131,6 +137,12 @@ pub async fn manage_watched_folders(
     // Connects to: storage::repo::index_repo and crawl_all_watched_folders() in crates/lane-local/src/indexer.rs
     match action.as_str() {
         "add" => {
+            if !state.ollama_runtime.is_local_setup_completed() {
+                return Err(AppError::Blocked(
+                    "LOCAL_SETUP_REQUIRED: Set up or connect Ollama before adding watched device folders."
+                        .to_string(),
+                ));
+            }
             let raw = path.ok_or_else(|| AppError::Validation("Missing folder path".to_string()))?;
             let norm = expand_and_normalize_path(&raw);
             let disk_path = Path::new(&norm.display_path);
@@ -150,6 +162,12 @@ pub async fn manage_watched_folders(
             execute_retroactive_scrub(&state.pools, &norm.path_key, &[])?;
         }
         "reindex" => {
+            if !state.ollama_runtime.is_local_setup_completed() {
+                return Err(AppError::Blocked(
+                    "LOCAL_SETUP_REQUIRED: Set up or connect Ollama before indexing local folders."
+                        .to_string(),
+                ));
+            }
             state.sync_folder_watcher();
             spawn_reindex_task(&state);
         }

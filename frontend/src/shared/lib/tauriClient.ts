@@ -23,11 +23,13 @@ import type {
   McpServerRow,
   ModelCatalogEntry,
   ModelStatusDto,
+  OllamaSetupProgressEvent,
   OnboardingStateDto,
   PathRule,
   PrivacyMode,
   PrivacyStatusDto,
   ProviderStatusDto,
+  RuntimeControlSnapshotDto,
   SearchScope,
   SourceCard,
   WatchedFolderStatus,
@@ -486,4 +488,97 @@ export async function generateDiagnosticsBundle(): Promise<string> {
   // Called from: frontend/src/features/privacy/PrivacyDashboard.tsx
   // Connects to: backend/src-tauri/src/commands/backup.rs (get_diagnostics_bundle)
   return invoke<string>("get_diagnostics_bundle");
+}
+
+export async function getRuntimeControlSnapshot(): Promise<RuntimeControlSnapshotDto> {
+  // getRuntimeControlSnapshot() fetches live Ollama detection, installed models, catalog, and global Start/Stop flags
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (get_runtime_control_snapshot)
+  return invoke<RuntimeControlSnapshotDto>("get_runtime_control_snapshot");
+}
+
+export async function connectExistingOllama(): Promise<RuntimeControlSnapshotDto> {
+  // connectExistingOllama() attaches GeneralBot to a pre-existing system Ollama binary or 127.0.0.1:11434 daemon
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (connect_existing_ollama)
+  return invoke<RuntimeControlSnapshotDto>("connect_existing_ollama");
+}
+
+export async function installOllamaOneClick(
+  onProgress: (ev: OllamaSetupProgressEvent) => void
+): Promise<RuntimeControlSnapshotDto> {
+  // installOllamaOneClick() downloads, extracts, and launches an app-managed Ollama runtime while streaming progress
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (install_ollama_one_click)
+  const channel = new Channel<OllamaSetupProgressEvent>();
+  channel.onmessage = onProgress;
+  return invoke<RuntimeControlSnapshotDto>("install_ollama_one_click", {
+    onProgress: channel,
+  });
+}
+
+export async function pullLocalModel(
+  modelId: string,
+  onProgress: (ev: OllamaSetupProgressEvent) => void
+): Promise<RuntimeControlSnapshotDto> {
+  // pullLocalModel() streams model layer downloads via 127.0.0.1 Ollama /api/pull and refreshes installedModels
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (pull_local_model)
+  const channel = new Channel<OllamaSetupProgressEvent>();
+  channel.onmessage = onProgress;
+  return invoke<RuntimeControlSnapshotDto>("pull_local_model", {
+    modelId,
+    onProgress: channel,
+  });
+}
+
+export async function cancelOllamaOperation(): Promise<void> {
+  // cancelOllamaOperation() aborts an active 1-click Ollama binary download or local model pull
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (cancel_ollama_operation)
+  await invoke<void>("cancel_ollama_operation");
+}
+
+export async function startAndActivateLocalModel(
+  modelId: string
+): Promise<RuntimeControlSnapshotDto> {
+  // startAndActivateLocalModel() warm-loads modelId into RAM, marks Ollama setup complete, and activates Local AI globally
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (start_and_activate_local_model)
+  return invoke<RuntimeControlSnapshotDto>("start_and_activate_local_model", {
+    modelId,
+  });
+}
+
+export async function setGlobalLocalAiActive(
+  active: boolean
+): Promise<RuntimeControlSnapshotDto> {
+  // setGlobalLocalAiActive() persists and applies the global Start/Stop switch for Local AI across all chats
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (set_global_local_ai_active)
+  return invoke<RuntimeControlSnapshotDto>("set_global_local_ai_active", {
+    active,
+  });
+}
+
+export async function setGlobalCloudAiActive(
+  active: boolean
+): Promise<RuntimeControlSnapshotDto> {
+  // setGlobalCloudAiActive() persists and applies the global Start/Stop switch for Cloud/API LLMs across all chats
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (set_global_cloud_ai_active)
+  return invoke<RuntimeControlSnapshotDto>("set_global_cloud_ai_active", {
+    active,
+  });
+}
+
+export async function deleteInstalledLocalModel(
+  modelId: string
+): Promise<RuntimeControlSnapshotDto> {
+  // deleteInstalledLocalModel() unloads modelId from RAM and deletes its local weights from disk
+  // Called from: frontend/src/features/ollama-setup/useRuntimeStore.ts
+  // Connects to: backend/src-tauri/src/commands/ollama_setup.rs (delete_installed_local_model)
+  return invoke<RuntimeControlSnapshotDto>("delete_installed_local_model", {
+    modelId,
+  });
 }

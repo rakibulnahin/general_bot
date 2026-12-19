@@ -59,12 +59,17 @@ pub async fn get_privacy_status(state: State<'_, AppState>) -> Result<PrivacySta
         .flatten()
         .unwrap_or_else(|| "auto".to_string());
 
-    let web_summarizer_label = active_web_summarizer_label(&state.pools);
+    let web_summarizer_label = if state.ollama_runtime.is_global_cloud_ai_active() {
+        active_web_summarizer_label(&state.pools)
+    } else {
+        "Cloud API Stopped (Local / Direct only)".to_string()
+    };
     let configured_cloud_providers = list_llm_providers(&state.pools)
         .map(|v| v.len())
         .unwrap_or(0);
 
-    let local_llm_online = state.loopback_llm.probe_health().await;
+    let local_llm_online = state.ollama_runtime.is_global_local_ai_active()
+        && state.loopback_llm.probe_health().await;
     let egress_entries = list_egress_entries(&state.pools, 200)?;
 
     let mut manifests = local_tool_manifests();

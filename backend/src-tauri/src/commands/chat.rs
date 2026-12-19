@@ -16,7 +16,7 @@ use crate::orchestrator::verifier::{
     check_local_file_freshness, is_executable_or_active_content,
 };
 use crate::orchestrator::{ChatStreamEvent, ProvenanceDto, SourceCardDto};
-use crate::sidecar::default_recommended_model_id;
+use crate::ollama_runtime::catalog::default_recommended_model_id;
 use crate::state::AppState;
 use serde::Serialize;
 use std::path::Path;

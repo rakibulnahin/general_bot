@@ -8,7 +8,7 @@
 // CONNECTIONS:
 //   - Invoked by: frontend/src/features/models/{ModelManager,CloudModelsPanel}.tsx
 //     and frontend/src/features/window-shell/useAppStore.ts.
-//   - Calls: src-tauri/src/{sidecar,key_store}.rs,
+//   - Calls: src-tauri/src/{ollama_runtime/catalog,key_store}.rs,
 //     crates/lane-local/src/{loopback_llm,embedder}.rs,
 //     crates/lane-web/src/cloud_llm.rs, and
 //     crates/storage/src/repo/{llm_repo,settings_repo}.rs.
@@ -18,7 +18,7 @@ use crate::error::AppError;
 use crate::key_store::{
     delete_secret_from_keychain, load_secret, mask_secret_middle, save_secret_to_keychain,
 };
-use crate::sidecar::{
+use crate::ollama_runtime::catalog::{
     default_recommended_model_id, detect_system_ram_gb, list_recommended_catalog, ModelCatalogEntry,
 };
 use crate::state::AppState;
@@ -195,7 +195,8 @@ pub async fn get_model_status(state: State<'_, AppState>) -> Result<ModelStatusD
         .ok()
         .flatten()
         .unwrap_or_else(default_recommended_model_id);
-    let runtime_online = state.loopback_llm.probe_health().await;
+    let runtime_online = state.ollama_runtime.is_global_local_ai_active()
+        && state.loopback_llm.probe_health().await;
 
     Ok(ModelStatusDto {
         active_local_model,
@@ -210,7 +211,7 @@ pub async fn get_model_status(state: State<'_, AppState>) -> Result<ModelStatusD
 pub fn list_model_catalog() -> Vec<ModelCatalogEntry> {
     // list_model_catalog() returns hardware-scored local models and license disclosures
     // Called from: frontend/src/features/models/ModelManager.tsx
-    // Connects to: sidecar::list_recommended_catalog()
+    // Connects to: ollama_runtime::catalog::list_recommended_catalog()
     list_recommended_catalog()
 }
 

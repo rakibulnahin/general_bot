@@ -7,16 +7,16 @@
 // CONNECTIONS:
 //   - Entry point called by: backend/src-tauri/src/main.rs.
 //   - Wires together: src-tauri/src/{state,approval_gate,error,key_store,
-//     pii_advisory,sidecar,orchestrator/**,commands/**}.rs.
+//     pii_advisory,ollama_runtime/**,orchestrator/**,commands/**}.rs.
 // ============================================================================
 
 pub mod approval_gate;
 pub mod commands;
 pub mod error;
 pub mod key_store;
+pub mod ollama_runtime;
 pub mod orchestrator;
 pub mod pii_advisory;
-pub mod sidecar;
 pub mod state;
 
 use chrono::Utc;
@@ -115,6 +115,15 @@ pub fn run_desktop_app() {
             commands::models::remove_llm_provider,
             commands::models::set_active_summarizer,
             commands::models::test_llm_provider,
+            commands::ollama_setup::get_runtime_control_snapshot,
+            commands::ollama_setup::connect_existing_ollama,
+            commands::ollama_setup::install_ollama_one_click,
+            commands::ollama_setup::pull_local_model,
+            commands::ollama_setup::cancel_ollama_operation,
+            commands::ollama_setup::start_and_activate_local_model,
+            commands::ollama_setup::set_global_local_ai_active,
+            commands::ollama_setup::set_global_cloud_ai_active,
+            commands::ollama_setup::delete_installed_local_model,
             commands::settings::get_web_provider_status,
             commands::settings::set_web_provider,
             commands::settings::remove_web_key,
@@ -168,6 +177,19 @@ fn setup_app_state_and_background_tasks(app: &AppHandle) -> Result<(), Box<dyn s
     reconcile_global_denies_on_boot(&state);
     create_daily_snapshot_if_due(&state);
 
+    let local_setup_done = state.ollama_runtime.is_local_setup_completed();
+    if !local_setup_done {
+        state.indexer_state.paused.store(true, Ordering::Relaxed);
+    }
+
+    // Auto-restore Local Ollama daemon & warm active model only if setup is complete and global Local AI was left Started (Thought 4)
+    {
+        let runtime_mgr = state.ollama_runtime.clone();
+        tauri::async_runtime::spawn(async move {
+            runtime_mgr.auto_restore_on_boot().await;
+        });
+    }
+
     // Start the persistent OS filesystem watcher and store its handle on AppState so folder additions sync immediately
     {
         let pools = state.pools.clone();
@@ -185,7 +207,7 @@ fn setup_app_state_and_background_tasks(app: &AppHandle) -> Result<(), Box<dyn s
         });
     }
 
-    {
+    if local_setup_done {
         let pools = state.pools.clone();
         let rules = state.rules.clone();
         let embedder = state.embedder.clone();
@@ -247,7 +269,10 @@ fn spawn_idle_resource_watchdog(app: AppHandle) {
             state.embedder.maybe_unload_if_idle(600);
 
             let last_llm = state.last_local_llm_use.load(Ordering::Relaxed);
-            if last_llm > 0 && (Utc::now().timestamp() - last_llm) >= 300 {
+            if state.ollama_runtime.is_global_local_ai_active()
+                && last_llm > 0
+                && (Utc::now().timestamp() - last_llm) >= 300
+            {
                 state.last_local_llm_use.store(0, Ordering::Relaxed);
                 let model = get_setting_string(&state.pools, "local_model")
                     .ok()
@@ -535,14 +560,15 @@ fn spawn_orb_cursor_supervisor(app: AppHandle) {
 }
 
 fn execute_clean_quit(app: &AppHandle) {
-    // execute_clean_quit() cancels active tasks, unloads local LLM, and checkpoints WAL on both DBs (§6.1)
+    // execute_clean_quit() cancels active tasks, unloads & stops local Ollama (Thought 7), and checkpoints WAL on both DBs (§6.1)
     // Called from: RunEvent::Exit handler in backend/src-tauri/src/lib.rs
-    // Connects to: AppState.app_cancel and StoragePools::checkpoint_all()
+    // Connects to: AppState.app_cancel, OllamaRuntimeManager::shutdown_on_app_exit(), and StoragePools::checkpoint_all()
     if let Some(state) = app.try_state::<AppState>() {
         state.app_cancel.cancel();
         for entry in state.active_turns.iter() {
             entry.value().cancel();
         }
+        state.ollama_runtime.shutdown_on_app_exit();
         state.pools.checkpoint_all();
     }
 }

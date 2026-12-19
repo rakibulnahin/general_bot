@@ -29,7 +29,7 @@ use crate::orchestrator::verifier::{verify_and_build_sources, CandidateSourceSlo
 use crate::orchestrator::{
     AnsweredByDto, ChatStreamEvent, LanePlan, ProvenanceDto, WebProvenanceDto,
 };
-use crate::sidecar::default_recommended_model_id;
+use crate::ollama_runtime::catalog::default_recommended_model_id;
 use crate::state::AppState;
 use egress::CloudWireKind;
 use lane_local::hybrid_ranker::{hybrid_search_local, RankedLocalHit};
@@ -108,8 +108,16 @@ pub async fn run_chat_turn(
         "streaming",
     )?;
 
-    let local_llm_online = state.loopback_llm.probe_health().await;
-    let web_label = active_web_summarizer_label(&state.pools);
+    let local_setup_completed = state.ollama_runtime.is_local_setup_completed();
+    let global_local_active = state.ollama_runtime.is_global_local_ai_active();
+    let global_cloud_active = state.ollama_runtime.is_global_cloud_ai_active();
+    let local_llm_online =
+        local_setup_completed && global_local_active && state.loopback_llm.probe_health().await;
+    let web_label = if global_cloud_active {
+        active_web_summarizer_label(&state.pools)
+    } else {
+        "Cloud API Stopped".to_string()
+    };
     let _ = channel.send(ChatStreamEvent::TurnStarted {
         message_id: assistant_msg_id.clone(),
         plan,
@@ -120,6 +128,58 @@ pub async fn run_chat_turn(
         },
         web_summarizer: Some(web_label),
     });
+
+    // Thought 2 Mandatory Gate: block local filesystem features until user connects or sets up Ollama
+    if matches!(plan, LanePlan::Local | LanePlan::Hybrid) && !local_setup_completed {
+        let can_offer_web = route.is_ambiguous_auto || matches!(plan, LanePlan::Hybrid);
+        let gate_msg = if can_offer_web {
+            format!(
+                "Local filesystem search requires connecting or setting up **Ollama** in the **AI** tab first.\n\nWould you like me to search the web for **\"{}\"** instead, or open the **AI** tab to run 1-click Ollama setup?",
+                user_query.as_str()
+            )
+        } else {
+            "Local filesystem features are locked until you connect an existing **Ollama** or complete **1-Click Ollama Setup** in the **AI** (or **Files**) tab.".to_string()
+        };
+        let _ = channel.send(ChatStreamEvent::Token {
+            delta: gate_msg.clone(),
+        });
+        let provenance = ProvenanceDto {
+            plan,
+            routing: route.reason,
+            answered_by: AnsweredByDto {
+                kind: "none".to_string(),
+                name: "Local Setup Gate".to_string(),
+                model: "Ollama setup required".to_string(),
+                key_source: None,
+            },
+            web: None,
+            device_files: 0,
+            notes: vec![
+                "Connect or install Ollama in the AI tab before using local filesystem features."
+                    .to_string(),
+            ],
+            offer_web: can_offer_web,
+        };
+        let prov_json = serde_json::to_string(&provenance).unwrap_or_default();
+        finalize_assistant_message(
+            &state.pools,
+            &assistant_msg_id,
+            &gate_msg,
+            "user_prompt",
+            "complete",
+            &prov_json,
+            &[],
+        )?;
+        let _ = channel.send(ChatStreamEvent::SourcesChecked {
+            sources: Vec::new(),
+        });
+        let _ = channel.send(ChatStreamEvent::TurnCompleted {
+            message_id: assistant_msg_id,
+            total_latency_ms: turn_start.elapsed().as_millis() as u64,
+            provenance: Some(provenance),
+        });
+        return Ok(());
+    }
 
     let _ = record_audit_event(
         &state.pools,
@@ -140,6 +200,12 @@ pub async fn run_chat_turn(
     let mut local_hits: Vec<RankedLocalHit> = Vec::new();
     let mut web_hits: Vec<WebSearchHit> = Vec::new();
     let mut provenance_notes: Vec<String> = Vec::new();
+    if matches!(plan, LanePlan::Local | LanePlan::Hybrid) && !global_local_active {
+        provenance_notes.push(
+            "Local Model is globally Stopped — click Start in the AI tab to enable local AI synthesis."
+                .to_string(),
+        );
+    }
     let mut web_provenance: Option<WebProvenanceDto> = None;
     let mut guardrail_executed = false;
 
@@ -504,6 +570,7 @@ pub async fn run_chat_turn(
     spawn_post_turn_memory_maintenance(
         state.pools.clone(),
         state.loopback_llm.clone(),
+        local_llm_online,
         chat_id.to_string(),
         local_model,
         user_query.as_str().to_string(),
@@ -847,9 +914,12 @@ fn format_hits_for_tool_reply(hits: &[RankedLocalHit]) -> String {
 fn resolve_active_cloud_llm(
     state: &AppState,
 ) -> Option<(CloudLlmConfig, Zeroizing<String>)> {
-    // resolve_active_cloud_llm() loads the user-selected Cloud LLM provider and its secret key (or None if 'local' is active)
+    // resolve_active_cloud_llm() loads the user-selected Cloud LLM provider and its secret key (or None if 'local' is active or Cloud AI is Stopped)
     // Called from: synthesize_web_only() in backend/src-tauri/src/orchestrator/engine.rs
-    // Connects to: app_settings `active_web_llm`, storage::repo::llm_repo, and key_store::load_secret()
+    // Connects to: OllamaRuntimeManager::is_global_cloud_ai_active(), app_settings `active_web_llm`, and key_store::load_secret()
+    if !state.ollama_runtime.is_global_cloud_ai_active() {
+        return None;
+    }
     let choice = get_setting_string(&state.pools, ACTIVE_WEB_LLM_SETTING)
         .ok()
         .flatten()
@@ -897,7 +967,12 @@ async fn synthesize_web_only(
     // synthesize_web_only() summarizes Lane W results via the active Cloud LLM (PublicContext ONLY) or falls back to Local LLM
     // Called from: run_chat_turn() in backend/src-tauri/src/orchestrator/engine.rs
     // Connects to: CloudWebLlm::stream_public_answer() or synthesize_on_local_model_or_fallback()
-    if let Some((cloud_cfg, api_key)) = resolve_active_cloud_llm(state) {
+    if !state.ollama_runtime.is_global_cloud_ai_active() {
+        notes.push(
+            "Cloud API Model is globally Stopped — click Start in the AI tab to enable API responses."
+                .to_string(),
+        );
+    } else if let Some((cloud_cfg, api_key)) = resolve_active_cloud_llm(state) {
         let provider_name = cloud_cfg.provider_name.clone();
         let model_id = cloud_cfg.model_id.clone();
         let key_source = cloud_cfg.key_source.clone();

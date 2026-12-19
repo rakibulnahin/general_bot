@@ -5,6 +5,7 @@
 // (`PermissionModal` & `QueryPreviewModal`).
 // CONNECTIONS:
 //   - Mounted by: frontend/src/app/main.tsx.
+//   - Hydrates: useRuntimeStore, useChatStore, and useAppStore on boot.
 //   - Renders: OrbCompanion.tsx, OnboardingWizard.tsx, PermissionModal.tsx,
 //     and QueryPreviewModal.tsx.
 // ============================================================================
@@ -12,6 +13,7 @@
 import { useEffect, useState } from "react";
 import { useChatStore } from "../features/chat/useChatStore";
 import { PermissionModal } from "../features/guardrails/PermissionModal";
+import { useRuntimeStore } from "../features/ollama-setup/useRuntimeStore";
 import { OnboardingWizard } from "../features/onboarding/OnboardingWizard";
 import { QueryPreviewModal } from "../features/privacy/QueryPreviewModal";
 import { OrbCompanion } from "../features/window-shell/OrbCompanion";
@@ -61,7 +63,12 @@ export function App() {
           await syncWindowMode("modal");
         }
 
-        await Promise.all([initializeChats(), refreshModelHealth(), refreshSummarizerLabel()]);
+        await Promise.all([
+          initializeChats(),
+          useRuntimeStore.getState().refreshSnapshot(),
+          refreshModelHealth(),
+          refreshSummarizerLabel(),
+        ]);
       } catch (err) {
         setBootError(`Waiting for Tauri desktop backend: ${String(err)}`);
       }

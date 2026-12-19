@@ -319,7 +319,10 @@ async fn try_public_only_rewrite(
     // try_public_only_rewrite() rewrites a follow-up query on the local LLM given ONLY PublicContext
     // Called from: build_safe_web_query() in backend/src-tauri/src/orchestrator/lane_router.rs
     // Connects to: LoopbackLlmClient::chat_completion() in crates/lane-local/src/loopback_llm.rs
-    if local_model.trim().is_empty() || !state.loopback_llm.probe_health().await {
+    if local_model.trim().is_empty()
+        || !state.ollama_runtime.is_global_local_ai_active()
+        || !state.loopback_llm.probe_health().await
+    {
         return None;
     }
     state.touch_local_llm_clock();
@@ -354,7 +357,10 @@ async fn draft_preview_query_locally(
     // draft_preview_query_locally() drafts a short candidate web search query locally for mandatory user confirmation
     // Called from: build_safe_web_query() in backend/src-tauri/src/orchestrator/lane_router.rs
     // Connects to: LoopbackLlmClient::chat_completion() -> paused on QueryPreviewModal before any egress
-    if local_model.trim().is_empty() || !state.loopback_llm.probe_health().await {
+    if local_model.trim().is_empty()
+        || !state.ollama_runtime.is_global_local_ai_active()
+        || !state.loopback_llm.probe_health().await
+    {
         return None;
     }
     state.touch_local_llm_clock();

@@ -93,6 +93,7 @@ pub fn pack_local_lane_context(
 pub fn spawn_post_turn_memory_maintenance(
     pools: storage::StoragePools,
     loopback: std::sync::Arc<lane_local::loopback_llm::LoopbackLlmClient>,
+    local_ai_active: bool,
     chat_id: String,
     local_model: String,
     user_prompt: String,
@@ -103,6 +104,9 @@ pub fn spawn_post_turn_memory_maintenance(
     // Connects to: storage::repo::chats_repo::{insert_chat_memory,update_split_summaries}
     tokio::spawn(async move {
         extract_heuristic_user_fact(&pools, &chat_id, &user_prompt, &user_msg_id);
+        if !local_ai_active {
+            return;
+        }
 
         let Ok(detail) = get_chat_detail(&pools, &chat_id) else {
             return;

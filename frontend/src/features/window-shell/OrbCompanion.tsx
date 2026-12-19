@@ -8,9 +8,9 @@
 //   - Rendered by: frontend/src/app/App.tsx.
 //   - Listens to: Rust events `orb-hover`, `orb-look`, and `orb-shell-command`
 //     emitted by backend/src-tauri/src/lib.rs.
-//   - Connects to: useAppStore, useChatStore, MessageList, Composer, and all
-//     tool drawers (FindModePanel, PrivacyDashboard, GuardrailsManager,
-//     ModelManager, MemoryDrawer, AuditLogDrawer, SettingsModal).
+//   - Connects to: useAppStore, useChatStore, useRuntimeStore, MessageList,
+//     Composer, and all tool drawers (FindModePanel, PrivacyDashboard,
+//     GuardrailsManager, ModelManager, MemoryDrawer, AuditLogDrawer, SettingsModal).
 // ============================================================================
 
 import { listen } from "@tauri-apps/api/event";
@@ -49,6 +49,7 @@ import { GuardrailsManager } from "../guardrails/GuardrailsManager";
 import { AuditLogDrawer } from "../memory-audit/AuditLogDrawer";
 import { MemoryDrawer } from "../memory-audit/MemoryDrawer";
 import { ModelManager } from "../models/ModelManager";
+import { useRuntimeStore } from "../ollama-setup/useRuntimeStore";
 import { PrivacyDashboard } from "../privacy/PrivacyDashboard";
 import { FindModePanel } from "../search-citations/FindModePanel";
 import { SettingsModal } from "../settings/SettingsModal";
@@ -63,7 +64,7 @@ const NAV_TABS: Array<{
   title: string;
 }> = [
   { id: "none", label: "Chat", title: "Active Chat Conversation" },
-  { id: "find", label: "Files", title: "Instant Local File Search (No AI Needed)" },
+  { id: "find", label: "Files", title: "Private On-Device File & Folder Search" },
   { id: "guardrails", label: "Rules", title: "Global & Per-Chat Folder Guardrails" },
   { id: "privacy", label: "Privacy", title: "Two-Lane Privacy & Outbound Egress Log" },
   { id: "models", label: "AI", title: "Local & Cloud AI Models & API Keys" },
@@ -83,6 +84,7 @@ export function OrbCompanion() {
     syncWindowMode,
     quitApplication,
   } = useAppStore();
+  const runtimeSnapshot = useRuntimeStore((s) => s.snapshot);
 
   const {
     chats,
@@ -570,6 +572,23 @@ export function OrbCompanion() {
   const activeChatTitle = chats[selIndex]?.title ?? "GeneralBot";
   const isIdleMinimized = !showMainCard && !showStandaloneHist && !hovered;
   const activeTabKey = histOpen ? "history" : activeDrawer;
+  const localPowerOnline = runtimeSnapshot
+    ? runtimeSnapshot.setupCompleted && runtimeSnapshot.globalLocalAiActive
+    : localRuntimeOnline;
+  const localHeaderStatus = runtimeSnapshot
+    ? !runtimeSnapshot.setupCompleted
+      ? "Setup Needed"
+      : runtimeSnapshot.globalLocalAiActive
+      ? runtimeSnapshot.activeLocalModel
+      : "Stopped"
+    : localRuntimeOnline
+    ? activeLocalModel
+    : "Stopped";
+  const apiHeaderStatus = runtimeSnapshot
+    ? runtimeSnapshot.globalCloudAiActive
+      ? runtimeSnapshot.activeCloudLabel || activeSummarizerLabel
+      : "Stopped"
+    : activeSummarizerLabel;
 
   return (
     <div
@@ -600,19 +619,16 @@ export function OrbCompanion() {
             <button
               type="button"
               onClick={() => setDrawer("models")}
-              title="Inspect local AI & Web summarizer status"
+              title="Inspect Global Local & API AI Start/Stop Controls"
               className="mt-0.5 inline-flex max-w-full items-center gap-1.5 rounded-full text-[10px] text-indigo-200/75 transition hover:text-amber-200"
             >
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  localRuntimeOnline ? "bg-emerald-400" : "bg-amber-400"
+                  localPowerOnline ? "bg-emerald-400" : "bg-amber-400"
                 }`}
               />
               <span className="truncate">
-                {localRuntimeOnline
-                  ? `🔒 ${activeLocalModel}`
-                  : "⚡ Instant File Find ready (Ollama offline)"}{" "}
-                • Web: {activeSummarizerLabel}
+                🔒 Local: {localHeaderStatus} • API: {apiHeaderStatus}
               </span>
             </button>
           </div>

@@ -7,6 +7,7 @@
 // health checks showing latency and masked key provenance (`Keychain` / `.env`).
 // CONNECTIONS:
 //   - Rendered by: frontend/src/features/models/ModelManager.tsx (`AI` tab).
+//   - Reads & mutates: frontend/src/features/ollama-setup/useRuntimeStore.ts.
 //   - Calls: listLlmProviders, saveLlmProvider, removeLlmProvider,
 //     setActiveSummarizer, testLlmProvider in frontend/src/shared/lib/tauriClient.ts,
 //     and useAppStore.{refreshSummarizerLabel, refreshModelHealth}.
@@ -18,6 +19,7 @@ import {
   KeyRound,
   Loader2,
   Pencil,
+  Play,
   Plus,
   Trash2,
   Zap,
@@ -35,6 +37,7 @@ import type {
   LlmKind,
   LlmProviderDto,
 } from "../../shared/types/ipc";
+import { useRuntimeStore } from "../ollama-setup/useRuntimeStore";
 import { useAppStore } from "../window-shell/useAppStore";
 
 interface CloudPreset {
@@ -122,6 +125,12 @@ export function CloudModelsPanel() {
   // Connects to: backend/src-tauri/src/commands/settings.rs via tauriClient.ts
   const { activeLocalModel, refreshModelHealth, refreshSummarizerLabel } =
     useAppStore();
+  const {
+    snapshot,
+    busyAction,
+    setCloudAiActive,
+    refreshSnapshot,
+  } = useRuntimeStore();
 
   const [providers, setProviders] = useState<LlmProviderDto[]>([]);
   const [localTest, setLocalTest] = useState<ConnectionTestDto | null>(null);
@@ -231,7 +240,7 @@ export function CloudModelsPanel() {
     try {
       const updated = await setActiveSummarizer(choice);
       setProviders(updated);
-      await refreshSummarizerLabel();
+      await Promise.all([refreshSummarizerLabel(), refreshSnapshot()]);
     } catch (err) {
       setErrorMsg(String(err));
     }
@@ -295,7 +304,7 @@ export function CloudModelsPanel() {
         enabled,
       });
       setProviders(updated);
-      await refreshSummarizerLabel();
+      await Promise.all([refreshSummarizerLabel(), refreshSnapshot()]);
       closeForm();
     } catch (err) {
       setErrorMsg(String(err));
@@ -312,7 +321,7 @@ export function CloudModelsPanel() {
     try {
       const updated = await removeLlmProvider(id);
       setProviders(updated);
-      await refreshSummarizerLabel();
+      await Promise.all([refreshSummarizerLabel(), refreshSnapshot()]);
       if (editing?.id === id) {
         closeForm();
       }
@@ -381,6 +390,27 @@ export function CloudModelsPanel() {
             </p>
           </div>
         </div>
+
+        {snapshot?.globalCloudAiActive === false && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/45 bg-amber-950/55 px-2.5 py-2 text-[11px] text-amber-200">
+            <span>
+              ⏸ Cloud API models are globally Stopped — click Start above to enable cloud Web answers.
+            </span>
+            <button
+              type="button"
+              disabled={busyAction !== "none"}
+              onClick={() => void setCloudAiActive(true)}
+              className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-500 px-2.5 py-1 text-[10.5px] font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+            >
+              {busyAction === "toggling_cloud" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Play className="h-3 w-3 fill-current" />
+              )}
+              <span>Start API Model</span>
+            </button>
+          </div>
+        )}
 
         {/* Active Web Responder Selector */}
         <div className="space-y-1">

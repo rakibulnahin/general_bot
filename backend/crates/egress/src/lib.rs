@@ -21,10 +21,13 @@ use privacy_types::{PublicContext, PublicText, UserQuery, WebQuery};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use ssrf::{validate_and_resolve_url, SsrfError};
+use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -80,6 +83,8 @@ pub enum EgressError {
     ResponseTooLarge,
     #[error("Too many redirects (max {MAX_REDIRECTS})")]
     TooManyRedirects,
+    #[error("Download cancelled by user")]
+    Cancelled,
     #[error("Upstream returned HTTP {status}: {body}")]
     UpstreamStatus { status: u16, body: String },
 }
@@ -133,10 +138,17 @@ impl EgressClient {
                     || host == "api.tavily.com"
                     || host.ends_with(".wikipedia.org")
             }
+            EgressPurpose::ModelDownload => {
+                host == "ollama.com"
+                    || host.ends_with(".ollama.com")
+                    || host == "github.com"
+                    || host == "objects.githubusercontent.com"
+                    || host == "release-assets.githubusercontent.com"
+                    || host.ends_with(".cloudflarestorage.com")
+            }
             EgressPurpose::CloudLlm
             | EgressPurpose::PageFetch
             | EgressPurpose::McpHttp
-            | EgressPurpose::ModelDownload
             | EgressPurpose::UpdateCheck => true,
         };
 
@@ -660,6 +672,144 @@ impl EgressClient {
         }
 
         Ok(PublicText::new(String::from_utf8_lossy(&resp_bytes).into_owned()))
+    }
+
+    pub async fn download_release_artifact(
+        &self,
+        url_str: &str,
+        dest_file: &Path,
+        max_bytes: u64,
+        cancelled: &AtomicBool,
+        mut on_progress: impl FnMut(u64, u64) + Send,
+    ) -> Result<u64, EgressError> {
+        // EgressClient::download_release_artifact() streams an official runtime archive to disk with HTTPS+SSRF redirect checks
+        // Called from: install_managed_ollama() in src-tauri/src/ollama_runtime/installer.rs
+        // Connects to: validate_and_resolve_url() in ssrf.rs and EgressClient::log_call()
+        let mut current_url = url_str.to_string();
+        let part_path = dest_file.with_extension("part");
+        if let Some(parent) = dest_file.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+
+        for _hop in 0..=MAX_REDIRECTS {
+            if cancelled.load(Ordering::Relaxed) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(EgressError::Cancelled);
+            }
+
+            let (parsed, host, addrs) = validate_and_resolve_url(&current_url, None).await?;
+            if parsed.scheme() != "https" {
+                return Err(EgressError::InsecureScheme(parsed.scheme().to_string()));
+            }
+            self.check_purpose_host(EgressPurpose::ModelDownload, &host)?;
+
+            let client = Self::build_pinned_client(&host, &addrs, 600)?;
+            let bytes_out = parsed.as_str().len();
+            let resp = client.get(parsed.clone()).send().await?;
+            let status = resp.status().as_u16();
+
+            if (300..400).contains(&status) {
+                self.log_call(
+                    None,
+                    EgressPurpose::ModelDownload,
+                    host.clone(),
+                    "GET",
+                    bytes_out,
+                    0,
+                    Some("[ollama-runtime-redirect]".to_string()),
+                    Some(status),
+                )
+                .await;
+                if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
+                    let loc_str = loc.to_str().unwrap_or("");
+                    let next = parsed
+                        .join(loc_str)
+                        .map_err(|e| SsrfError::InvalidUrl(loc_str.to_string(), e.to_string()))?;
+                    current_url = next.to_string();
+                    continue;
+                }
+            }
+
+            if !(200..300).contains(&status) {
+                let body_txt = resp.text().await.unwrap_or_default();
+                self.log_call(
+                    None,
+                    EgressPurpose::ModelDownload,
+                    host,
+                    "GET",
+                    bytes_out,
+                    body_txt.len(),
+                    Some("[ollama-runtime-download]".to_string()),
+                    Some(status),
+                )
+                .await;
+                return Err(EgressError::UpstreamStatus {
+                    status,
+                    body: body_txt.chars().take(240).collect(),
+                });
+            }
+
+            let total_len = resp.content_length().unwrap_or(0);
+            if total_len > max_bytes {
+                return Err(EgressError::ResponseTooLarge);
+            }
+
+            let mut out_file = tokio::fs::File::create(&part_path)
+                .await
+                .map_err(|e| EgressError::UpstreamStatus {
+                    status: 500,
+                    body: format!("Failed to create download file: {e}"),
+                })?;
+
+            let mut downloaded: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                if cancelled.load(Ordering::Relaxed) {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(EgressError::Cancelled);
+                }
+                let chunk = chunk_res?;
+                downloaded += chunk.len() as u64;
+                if downloaded > max_bytes {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(EgressError::ResponseTooLarge);
+                }
+                out_file.write_all(&chunk).await.map_err(|e| {
+                    EgressError::UpstreamStatus {
+                        status: 500,
+                        body: format!("Disk write error: {e}"),
+                    }
+                })?;
+                on_progress(downloaded, total_len);
+            }
+            let _ = out_file.flush().await;
+            drop(out_file);
+
+            tokio::fs::rename(&part_path, dest_file).await.map_err(|e| {
+                EgressError::UpstreamStatus {
+                    status: 500,
+                    body: format!("Failed to finalize downloaded file: {e}"),
+                }
+            })?;
+
+            self.log_call(
+                None,
+                EgressPurpose::ModelDownload,
+                host,
+                "GET",
+                bytes_out,
+                downloaded as usize,
+                Some("[ollama-runtime-download]".to_string()),
+                Some(status),
+            )
+            .await;
+
+            return Ok(downloaded);
+        }
+
+        Err(EgressError::TooManyRedirects)
     }
 }
 

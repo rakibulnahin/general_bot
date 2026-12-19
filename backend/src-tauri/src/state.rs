@@ -10,6 +10,7 @@
 
 use crate::approval_gate::ApprovalGate;
 use crate::error::AppError;
+use crate::ollama_runtime::OllamaRuntimeManager;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use egress::EgressClient;
@@ -40,6 +41,7 @@ pub struct AppState {
     pub folder_watcher: OnceLock<Arc<FolderWatcher>>,
     pub egress: Arc<EgressClient>,
     pub loopback_llm: Arc<LoopbackLlmClient>,
+    pub ollama_runtime: Arc<OllamaRuntimeManager>,
     pub approvals: Arc<ApprovalGate>,
     pub active_turns: DashMap<String, CancellationToken>,
     pub find_mode_sources: DashMap<String, storage::repo::chats_repo::StoredSourceRow>,
@@ -79,6 +81,12 @@ impl AppState {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(11434);
         let loopback_llm = Arc::new(LoopbackLlmClient::new(ollama_port, None));
+        let ollama_runtime = Arc::new(OllamaRuntimeManager::new(
+            data_dir,
+            pools.clone(),
+            egress.clone(),
+            loopback_llm.clone(),
+        ));
 
         Ok(Self {
             pools,
@@ -88,6 +96,7 @@ impl AppState {
             folder_watcher: OnceLock::new(),
             egress,
             loopback_llm,
+            ollama_runtime,
             approvals: Arc::new(ApprovalGate::new()),
             active_turns: DashMap::new(),
             find_mode_sources: DashMap::new(),

@@ -5,15 +5,18 @@
 // thumbs up/down feedback bars.
 // CONNECTIONS:
 //   - Rendered by: frontend/src/features/window-shell/OrbCompanion.tsx.
-//   - Reads: frontend/src/features/chat/useChatStore.ts and useAppStore.ts.
-//   - Renders: LaneBadge.tsx, MarkdownMessage.tsx, ProvenanceBar.tsx,
-//     SourceCardList.tsx, FeedbackBar.tsx, and GuardrailBanner.tsx.
+//   - Reads: frontend/src/features/chat/useChatStore.ts, useAppStore.ts, and
+//     frontend/src/features/ollama-setup/useRuntimeStore.ts.
+//   - Renders: OllamaSetupGate.tsx, LaneBadge.tsx, MarkdownMessage.tsx,
+//     ProvenanceBar.tsx, SourceCardList.tsx, FeedbackBar.tsx, and GuardrailBanner.tsx.
 // ============================================================================
 
 import { FolderSearch, Globe, HardDrive, ShieldAlert, Sparkles } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { StoredMessage } from "../../shared/types/ipc";
 import { GuardrailBanner } from "../guardrails/GuardrailBanner";
+import { OllamaSetupGate } from "../ollama-setup/OllamaSetupGate";
+import { useRuntimeStore } from "../ollama-setup/useRuntimeStore";
 import { SourceCardList } from "../search-citations/SourceCardList";
 import { useAppStore } from "../window-shell/useAppStore";
 import { FeedbackBar } from "./FeedbackBar";
@@ -55,8 +58,9 @@ export function MessageList() {
     sendUserPrompt,
   } = useChatStore();
 
-  const { setDrawer, setScope, setComposerPrefill, localRuntimeOnline } =
+  const { scope, setDrawer, setScope, setComposerPrefill, localRuntimeOnline } =
     useAppStore();
+  const snapshot = useRuntimeStore((s) => s.snapshot);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -80,6 +84,13 @@ export function MessageList() {
       )}
 
       {recentGuardrailNotice && <GuardrailBanner notice={recentGuardrailNotice} />}
+
+      {scope === "device" && snapshot && !snapshot.setupCompleted && (
+        <OllamaSetupGate
+          compact
+          title="🔒 Complete 1-Click Ollama Setup to use My Files"
+        />
+      )}
 
       {messages.length === 0 && !isStreaming && (
         <div className="py-3 space-y-3">
@@ -166,16 +177,31 @@ export function MessageList() {
             </button>
           </div>
 
-          {!localRuntimeOnline && (
+          {snapshot && !snapshot.setupCompleted && scope !== "device" ? (
             <button
               type="button"
-              onClick={() => setDrawer("settings")}
+              onClick={() => setDrawer("models")}
               className="w-full rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-left text-[10.5px] text-amber-200 transition hover:bg-amber-500/15"
             >
-              💡 <strong>Tip:</strong> Add a folder in <strong>Settings</strong> to use{" "}
-              <strong>Instant File Find</strong> right away, or start Ollama for local AI chat.
+              🔒 <strong>Complete 1-Click Ollama Setup to use My Files</strong> — connect existing Ollama or install in 1 click →
             </button>
-          )}
+          ) : snapshot && !snapshot.globalLocalAiActive ? (
+            <button
+              type="button"
+              onClick={() => setDrawer("models")}
+              className="w-full rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-left text-[10.5px] text-amber-200 transition hover:bg-amber-500/15"
+            >
+              ⏸ <strong>Local Model is Stopped</strong> — open the <strong>AI</strong> tab to Start Local AI anytime.
+            </button>
+          ) : !localRuntimeOnline ? (
+            <button
+              type="button"
+              onClick={() => setDrawer("models")}
+              className="w-full rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-left text-[10.5px] text-amber-200 transition hover:bg-amber-500/15"
+            >
+              💡 <strong>Tip:</strong> Open the <strong>AI</strong> tab to inspect Local &amp; Cloud runtime controls, or add folders in <strong>Setup</strong>.
+            </button>
+          ) : null}
         </div>
       )}
 
